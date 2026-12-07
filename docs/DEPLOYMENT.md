@@ -124,7 +124,10 @@ Readiness checks the host OS, virtualization extensions, memory, storage, Hyper-
 
 ## 2. Continue Inside The VM
 
-1. Connect to `LocalBox-Client` through Azure Bastion.
+1. Connect to `LocalBox-Client` through Azure Bastion using **VM Password** authentication:
+   - **Username:** `localadmin` (or `.\localadmin` if Windows requires a local-account prefix), unless you changed `adminUsername` in `infra/main.bicepparam`.
+   - **Password:** the value you set in `AZURE_LOCAL_SANDBOX_ADMIN_PASSWORD` before deployment.
+   - This is the outer VM's local administrator account, not your Azure sign-in or the nested VM credentials requested by setup.
 2. Download these two ISO files inside `LocalBox-Client`:
   - **Windows Server 2025** from a licensed Microsoft channel or the [Microsoft Evaluation Center](https://www.microsoft.com/evalcenter/download-windows-server-2025). This becomes the parent disk for the nested management host, so a `(Desktop Experience)` image index is required.
   - **Azure Local** from **Azure portal > Azure Local > Get started > Download software**. Select the subscription and release, accept the license terms, and download the ISO. This becomes the parent disk for the two Azure Local nodes.

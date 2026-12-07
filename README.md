@@ -95,7 +95,10 @@ users can run only the prerequisite checks by passing `-PreflightOnly` to
 
 After deployment:
 
-1. Connect to `LocalBox-Client` through Azure Bastion.
+1. Connect to `LocalBox-Client` through Azure Bastion using **VM Password** authentication:
+   - **Username:** `localadmin` (or `.\localadmin` if Windows requires a local-account prefix), unless you changed `adminUsername` in `infra/main.bicepparam`.
+   - **Password:** the value you set in `AZURE_LOCAL_SANDBOX_ADMIN_PASSWORD` before deployment.
+   - This is the outer VM's local administrator account, not your Azure sign-in or the nested VM credentials requested by setup.
 2. Download the Windows Server 2025 and Azure Local ISOs inside the VM.
 3. Double-click **Azure Local Sandbox Setup** on the desktop.
 4. Select both ISOs, choose their image indexes, and enter the requested credentials.

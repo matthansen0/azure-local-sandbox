@@ -205,8 +205,8 @@ Do not reintroduce these. Each one cost real time to find.
 
 ## Cost and containment
 
-- ~$3.90/hour running, ~$1.70/hour deallocated (disk only). Deallocate when idle, delete the
-  resource group when finished.
+- See the [cost comparison](README.md#prerequisites) for the default and high-performance
+  profiles. Deallocate when idle; delete the resource group when finished.
 - A key vault is soft-deleted for 30 days and its name is derived from subscription plus
   resource group, so a rebuilt group collides with its own previous vault. Preflight reports
   this and prints the purge command; `-PurgeSoftDeletedKeyVault` handles it automatically.

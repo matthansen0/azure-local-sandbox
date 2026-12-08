@@ -25,10 +25,19 @@ param adminUsername string = 'localadmin'
 @maxLength(123)
 param adminPassword string
 
-@description('Azure VM size for LocalBox-Client.')
+@description('Use eight Premium SSD v2 data disks rated for 80,000 IOPS and 3,200 MB/s aggregate on a new host.')
+param highPerformanceStorage bool = false
+
+@description('Common VM and Premium SSD v2 availability zone; used only for high-performance storage.')
+@allowed(['1', '2', '3'])
+param storageAvailabilityZone string = '1'
+
+@description('Azure VM size for LocalBox-Client. High-performance storage always uses E64s_v6.')
 @allowed([
   'Standard_E32s_v5'
   'Standard_E32s_v6'
+  'Standard_E48s_v6'
+  'Standard_E64s_v6'
 ])
 param vmSize string = 'Standard_E32s_v6'
 
@@ -120,6 +129,7 @@ module host 'modules/host.bicep' = {
     bootstrapScriptUri: bootstrapScriptUri
     deployBootstrap: deployBootstrap
     grantSandboxOwnerRole: grantSandboxOwnerRole
+    highPerformanceStorage: highPerformanceStorage
     hciResourceProviderObjectId: hciResourceProviderObjectId
     imageVersion: hostImageVersion
     azureLocalLocation: azureLocalLocation
@@ -128,6 +138,7 @@ module host 'modules/host.bicep' = {
     resourceGroupName: sandboxResourceGroup.name
     sourceArchiveUri: sourceArchiveUri
     sourceArchiveSha256: sourceArchiveSha256
+    storageAvailabilityZone: storageAvailabilityZone
     subnetId: network.outputs.hostSubnetId
     subscriptionId: subscription().subscriptionId
     tags: tags

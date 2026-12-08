@@ -344,6 +344,18 @@ Review the deterministic `azure-local-validate` deployment in the sandbox resour
 
 `Deploy-AzureLocal.ps1 -Mode Deploy` requires a successful validation and the exact same pinned Quickstart template hash.
 
+### The Azure host shut down during cloud deployment
+
+Check the host VM's Azure Activity Log for **Deallocate Virtual Machine** or **Power Off Virtual
+Machine**. A passing preflight rules out an enabled standard auto-shutdown schedule only when
+it could check the schedule; external automation can still stop the VM. Arrange an uninterrupted
+window before continuing. Wait for both nodes to return to **Connected** in Azure Arc.
+
+If Azure offers **Resume deployment**, use it rather than resetting deployment settings. A
+subsequent sandbox run with `-Deploy` can wait on that operation or record its successful result
+and proceed to final checks. Use `-ResetFailedDeploymentSettings` only when you intend a fresh
+submission and have ruled out an Azure resume.
+
 ### Key vault name is already in use after deleting the resource group
 
 The key vault name is derived from the subscription ID and resource group name, so it is identical every time you rebuild the same sandbox. Azure always soft-deletes key vaults, so deleting the resource group leaves the old vault reserving that name for its 30 day retention window and the next validation fails to create it.

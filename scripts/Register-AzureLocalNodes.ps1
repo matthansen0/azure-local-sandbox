@@ -144,10 +144,22 @@ function Get-ConnectedMachine {
 function Get-ArcNodeBootTime {
     param(
         [Parameter(Mandatory)][string]$VirtualMachineName,
-        [Parameter(Mandatory)][PSCredential]$Credential
+        [Parameter(Mandatory)][PSCredential]$Credential,
+        [switch]$RequireBootstrapService
     )
 
-    Invoke-Command -VMName $VirtualMachineName -Credential $Credential -ErrorAction Stop -ScriptBlock {
+    Invoke-Command -VMName $VirtualMachineName -Credential $Credential -ErrorAction Stop `
+        -ArgumentList ([bool]$RequireBootstrapService) -ScriptBlock {
+        param([bool]$RequireBootstrapService)
+
+        if ($RequireBootstrapService) {
+            try {
+                $null = Get-ArcBootstrapStatus -ErrorAction Stop
+            }
+            catch [System.ServiceModel.EndpointNotFoundException] {
+                return
+            }
+        }
         (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime()
     }
 }
@@ -162,21 +174,53 @@ function Wait-ArcNodeRestart {
     $deadline = (Get-Date).AddMinutes(15)
     do {
         try {
-            $bootTime = Get-ArcNodeBootTime -VirtualMachineName $VirtualMachineName -Credential $Credential
-            if ($bootTime -gt $PreviousBootTime) {
+            $bootTime = Get-ArcNodeBootTime -VirtualMachineName $VirtualMachineName -Credential $Credential -RequireBootstrapService
+            if ($null -ne $bootTime -and $bootTime -gt $PreviousBootTime) {
                 return
             }
-            $lastObservation = 'PowerShell Direct responded, but the guest boot time did not change.'
+            $lastObservation = if ($null -eq $bootTime) {
+                'PowerShell Direct responded, but the Azure Arc bootstrap service is not ready.'
+            }
+            else {
+                'PowerShell Direct responded, but the guest boot time did not change.'
+            }
         }
-        catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
+        catch [System.Management.Automation.Remoting.PSRemotingTransportException],
+              [System.Management.Automation.Remoting.PSRemotingDataStructureException] {
             $lastObservation = $_.Exception.Message
         }
 
         if ((Get-Date) -ge $deadline) {
-            throw "Arc initialization lost PowerShell Direct to '$VirtualMachineName' and could not confirm a guest reboot within 15 minutes. Last observation: $lastObservation"
+            throw "Arc initialization lost PowerShell Direct to '$VirtualMachineName' and could not confirm a guest reboot and bootstrap readiness within 15 minutes. Last observation: $lastObservation"
         }
         Start-Sleep -Seconds 10
     } while ($true)
+}
+
+function Receive-ArcInitializationJob {
+    param(
+        [Parameter(Mandatory)][System.Management.Automation.Job]$Job,
+        [Parameter(Mandatory)][string]$VirtualMachineName
+    )
+
+    $deadline = (Get-Date).AddHours(3)
+    while ($true) {
+        $jobState = $Job.State
+        if ($jobState -eq 'Blocked' -or 'Blocked' -in @($Job.ChildJobs | ForEach-Object State)) {
+            throw "Arc initialization on '$VirtualMachineName' asked for interactive input despite an explicit target. No prompt will be answered; check the guest bootstrap logs."
+        }
+        Receive-Job -Job $Job -ErrorAction Stop
+        if ($jobState -eq 'Completed') { return }
+        if ($jobState -in @('Failed', 'Stopped', 'Disconnected')) {
+            $reason = $Job.ChildJobs | ForEach-Object { $_.JobStateInfo.Reason } | Select-Object -First 1
+            if ($reason) { throw $reason }
+            throw "Arc initialization job on '$VirtualMachineName' ended in state '$jobState'."
+        }
+        if ((Get-Date) -ge $deadline) {
+            throw "Arc initialization on '$VirtualMachineName' did not return within three hours. Check the guest's update and Arc bootstrap status before re-running; the guest update may still be active."
+        }
+        Start-Sleep -Seconds 5
+    }
 }
 
 # The credential is qualified as .\Administrator above, so the guard compares the account name.
@@ -382,12 +426,14 @@ $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
         # Re-issued per attempt because a retry starts long after the previous token was minted.
         $accessTokenResponse = Get-AzAccessToken -ResourceUrl 'https://management.azure.com/'
         $armAccessToken = ConvertFrom-SecureToken -Token $accessTokenResponse.Token
+        $initializationJob = $null
         try {
             Write-Step "Running Invoke-AzStackHciArcInitialization on $($nodeConfiguration.Name), attempt $attempt of $ArcInitializationAttempts. A zero-day update can take over an hour and reboot the guest."
-            Invoke-Command `
+            $initializationJob = Invoke-Command `
                 -VMName $nodeConfiguration.Name `
                 -Credential $LocalAdministratorCredential `
                 -ArgumentList $context, $armAccessToken, $accountId, $solutionVersion `
+                -AsJob `
                 -ErrorAction Stop `
                 -ScriptBlock {
                     param(
@@ -396,6 +442,11 @@ $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
                         [string]$AccountId,
                         [string]$TargetSolutionVersion
                     )
+
+                    $bootstrapCommand = Get-Command Invoke-AzStackHciArcInitialization -ErrorAction Stop
+                    if (-not $bootstrapCommand.Parameters.ContainsKey('TargetSolutionVersion')) {
+                        throw 'The Azure Local media bootstrap does not accept TargetSolutionVersion. Use supported media for unattended registration.'
+                    }
 
                     $parameters = @{
                         TenantId              = $Context.tenantId
@@ -411,10 +462,14 @@ $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
                     Invoke-AzStackHciArcInitialization @parameters
                 }
 
+            Receive-ArcInitializationJob -Job $initializationJob -VirtualMachineName $nodeConfiguration.Name
             $initializationResult = 'InitializationInvoked'
         }
         catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
-            if ($_.FullyQualifiedErrorId -notmatch '^2100,PSSessionStateBroken(?:,|$)') {
+            # ErrorAction Stop can replace the remoting error ID with the exception type.
+            if ($_.Exception.ErrorCode -ne 2100 -and
+                $_.FullyQualifiedErrorId -notmatch '^2100,PSSessionStateBroken(?:,|$)' -and
+                $_.Exception.Message -notmatch 'The Hyper-V socket target process has ended\.') {
                 throw
             }
             if ($rebootCount -ge 3) {
@@ -441,6 +496,9 @@ $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
         finally {
             $armAccessToken = $null
             $accessTokenResponse = $null
+            if ($initializationJob) {
+                Remove-Job -Job $initializationJob -Force
+            }
         }
     }
 

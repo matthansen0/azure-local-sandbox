@@ -24,7 +24,8 @@ workloads.
 
 ## What It Builds
 
-- A private `Standard_E32s_v6` Azure VM with Bastion and NAT Gateway.
+- A private Azure VM with Bastion and NAT Gateway: `Standard_E32s_v6` by default, or
+  `Standard_E64s_v6` with [high-performance storage](docs/DEPLOYMENT.md#optional-higher-storage-performance).
 - `AzLHOST1` and `AzLHOST2` as nested Azure Local nodes.
 - `AzLMGMT` as a nested Hyper-V host running `JumpstartDC` and `Vm-Router`.
 - Active Directory, DNS, routing, Azure Arc registration, and Azure Local cloud deployment.
@@ -33,7 +34,8 @@ workloads.
 
 ## Prerequisites
 
-- An Azure subscription with sufficient permissions and `E32s` quota.
+- An Azure subscription with sufficient permissions and VM quota (32 vCPUs by default,
+  64 with `-HighPerformanceStorage`).
 - PowerShell 7.2+, Azure CLI, and Git on the deployment workstation.
 - Windows Server 2025 and Azure Local ISO media downloaded from authorized Microsoft sources.
 - A clean Git commit containing the exact source being deployed.
@@ -42,16 +44,18 @@ The lab is expensive while running and continues to incur disk, Bastion, and NAT
 charges while the VM is deallocated. The default `centralus` host region offers
 the free Azure Bastion Developer SKU, which the deployment selects automatically.
 
-Approximate pay-as-you-go costs (Central US, `Standard_E32s_v6` with 8× 1 TiB
-Premium SSD data disks):
+Approximate Central US pay-as-you-go costs in USD for the Windows host VM and its disks,
+using [Azure retail rates](https://learn.microsoft.com/azure/cost-management-billing/automate/retail-prices-api)
+checked December 8, 2026 (no discounts; 730 hours/month for P30 disks):
 
-| State | Cost |
-|---|---|
-| Running | ~$3.90/hour |
-| Deallocated | ~$1.70/hour |
+| Host profile | Running (VM + disks) | Deallocated (disks only) |
+|---|---:|---:|
+| Default: `E32s_v6`, 1 P30 OS disk + 8 P30 data disks | ~$5.53/hour | ~$1.67/hour |
+| `-HighPerformanceStorage`: `E64s_v6`, 1 P30 OS disk + 8 Premium SSD v2 data disks at 10,000 IOPS and 400 MB/s each | ~$9.51/hour | ~$1.79/hour |
 
-Deallocated cost is disk charges only (9× P30). Deallocate the VM when not in use
-and delete the resource group when the lab is no longer needed.
+These estimates exclude networking, paid Bastion, monitoring, and any Azure Local service
+charges. Deallocating the VM stops compute charges, not disk or network charges. Delete the
+resource group when the lab is no longer needed.
 
 Budget roughly six hours end to end, not including ISO downloads. Actual time varies with host
 storage and the Azure Local service stages. See [nested disk provisioning](docs/TECHNICAL.md#nested-disk-provisioning)
@@ -79,6 +83,9 @@ $env:AZURE_LOCAL_SANDBOX_ADMIN_PASSWORD = '<strong-password>'
 
 The deployment installs Hyper-V, creates storage and networking, stages the exact
 Git commit through temporary private Azure Storage, and reboots the VM once.
+
+For a new host, add `-HighPerformanceStorage` to double the provisioned data disk limits to
+80,000 IOPS and 3,200 MB/s. See the [high-performance setup example](docs/DEPLOYMENT.md#optional-higher-storage-performance).
 
 ### Preflight, Validate, and Deploy
 

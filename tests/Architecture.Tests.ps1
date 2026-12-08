@@ -541,15 +541,16 @@ Describe 'Host performance contract' {
         $hostTemplate | Should -Match 'enableAcceleratedNetworking: true'
     }
 
-    It 'keeps ReadOnly caching on the nested VM data disks' {
-        # ReadWrite would risk Storage Spaces data on a crash; None would forfeit the cached read budget.
-        $dataDiskBlock = [regex]::Match(
+    It 'retains cached standard disks and attaches uncached Premium SSD v2 disks only for the opt-in profile' {
+        $dataDiskProfiles = [regex]::Match(
             $hostTemplate,
-            'dataDisks: \[for diskIndex in range\(0, dataDiskCount\): \{(?<body>.*?)\n      \}\]',
+            'dataDisks: \[for diskIndex in range\(0, dataDiskCount\): highPerformanceStorage \? \{(?<fast>.*?)\} : \{(?<standard>.*?)\n      \}\]',
             'Singleline'
-        ).Groups['body'].Value
-        $dataDiskBlock | Should -Match "caching: 'ReadOnly'"
-        $dataDiskBlock | Should -Not -Match "caching: 'ReadWrite'"
+        ).Groups
+        $dataDiskProfiles['standard'].Value | Should -Match "caching: 'ReadOnly'"
+        $dataDiskProfiles['standard'].Value | Should -Not -Match "caching: 'ReadWrite'"
+        $dataDiskProfiles['fast'].Value | Should -Match "caching: 'None'"
+        $dataDiskProfiles['fast'].Value | Should -Match "createOption: 'Attach'"
     }
 
     It 'keeps the disk aggregate inside the uncached ceiling of the default VM size' {

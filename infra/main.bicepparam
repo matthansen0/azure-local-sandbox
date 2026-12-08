@@ -6,7 +6,6 @@ param resourceGroupName = 'rg-azure-local-sandbox'
 param namePrefix = 'localbox'
 param adminUsername = 'localadmin'
 param adminPassword = readEnvironmentVariable('AZURE_LOCAL_SANDBOX_ADMIN_PASSWORD')
-param vmSize = 'Standard_E32s_v6'
 param hostImageVersion = readEnvironmentVariable('AZURE_LOCAL_SANDBOX_HOST_IMAGE_VERSION')
 param deployBastion = true
 param bastionSku = 'Developer'

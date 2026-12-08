@@ -51,6 +51,8 @@ param(
     # Purging is irreversible, so a blocking vault is reported rather than removed unless this is set.
     [switch]$PurgeSoftDeletedKeyVault,
 
+    [switch]$ResetFailedDeploymentSettings,
+
     [ValidateSet('Images', 'NestedVMs', 'GuestDisks', 'LevelOne', 'ManagementPlane', 'ArcRegistration', 'Validation', 'Deployment')]
     [string[]]$ForceStage = @(),
 
@@ -67,6 +69,7 @@ $localCredential = $LocalAdministratorCredential
 $domainCredential = $DomainAdministratorCredential
 $deploymentCredential = $LcmCredential
 $solutionVersion = $TargetSolutionVersion
+$allowDeploymentReset = $ResetFailedDeploymentSettings
 $forcedStages = @($ForceStage)
 $labConfigurationPath = $ConfigurationPath
 
@@ -153,6 +156,14 @@ if ($deploymentCredential.Password.Length -lt 14) {
 }
 
 New-Item -Path $stateRoot -ItemType Directory -Force | Out-Null
+
+$lockPath = Join-Path $stateRoot 'orchestration.lock'
+try {
+    $runLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+}
+catch [IO.IOException] {
+    throw "Cannot acquire the deployment lock at '$lockPath'. Check for another deployment run. $($_.Exception.Message)"
+}
 
 # A run lasts hours and the console that started it is often gone by the time anyone looks, so the
 # whole thing is transcribed to disk, starting before the gates so a failed check is captured too.
@@ -365,6 +376,7 @@ try {
                 -ConfigurationPath $labConfigurationPath `
                 -LocalAdministratorCredential $localCredential `
                 -LcmCredential $deploymentCredential `
+                -ResetFailedDeploymentSettings:$allowDeploymentReset `
                 -PurgeSoftDeletedKeyVault:$PurgeSoftDeletedKeyVault
         }
     }
@@ -379,6 +391,7 @@ try {
                 -ConfigurationPath $labConfigurationPath `
                 -LocalAdministratorCredential $localCredential `
                 -LcmCredential $deploymentCredential `
+                -ResetFailedDeploymentSettings:$allowDeploymentReset `
                 -PurgeSoftDeletedKeyVault:$PurgeSoftDeletedKeyVault
         }
     }
@@ -407,6 +420,7 @@ catch {
         failedAt         = (Get-Date).ToUniversalTime().ToString('o')
         message          = $_.Exception.Message
         exceptionType    = $_.Exception.GetType().FullName
+        errorId          = $_.FullyQualifiedErrorId
         position         = $_.InvocationInfo.PositionMessage
         scriptStackTrace = $_.ScriptStackTrace
         transcript       = $transcriptPath
@@ -427,8 +441,13 @@ catch {
     throw
 }
 finally {
-    if ($transcriptStarted) {
-        Write-Information "Run log: $transcriptPath" -InformationAction Continue 6>&1
-        Stop-Transcript | Out-Null
+    try {
+        if ($transcriptStarted) {
+            Write-Information "Run log: $transcriptPath" -InformationAction Continue 6>&1
+            Stop-Transcript | Out-Null
+        }
+    }
+    finally {
+        $runLock.Dispose()
     }
 }

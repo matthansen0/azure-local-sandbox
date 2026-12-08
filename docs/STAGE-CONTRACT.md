@@ -16,6 +16,9 @@ Two gates run first, and neither costs meaningful time or money:
    managed-identity sign-in, the sandbox resource group, and the soft-deleted key vault collision.
 
 `-PreflightOnly` stops after these. `-SkipAzurePreflight` runs only the first.
+The Azure gate checks the standard VM auto-shutdown schedule but cannot detect all subscription
+or tenant automation. An exclusive host lock prevents two local orchestrator runs; Windows
+releases the lock when the owning process exits, including during a shutdown.
 
 If Arc registration is pending and no version is pinned, a normal deployment checks Azure's
 platform update catalog against the original Azure Local ISO filename. It selects the highest
@@ -73,7 +76,8 @@ because they cannot produce a working lab:
 - Forcing `GuestDisks` while `level-one-guests.json` exists. Disks are specialized once, before first
   boot, and re-specializing a booted guest does not undo what first boot already wrote.
 
-Forcing `ArcRegistration`, `Validation`, or `Deployment` is safe; each is idempotent against Azure.
+Forcing a stage bypasses its local marker, not the live Azure checks. Cloud stages still protect
+an active or completed deployment; forcing a stage does not reset Azure deployment settings.
 
 ## Failure handling inside stages
 
@@ -81,8 +85,12 @@ Forcing `ArcRegistration`, `Validation`, or `Deployment` is safe; each is idempo
   without either. A stall is reported as a hang rather than left to run out the clock.
 - `ArcRegistration` retries `PrepareKvaTimeoutError` up to `-ArcInitializationAttempts` total attempts
   (default 3). If the Hyper-V socket closes during initialization, it waits up to 15 minutes for
-  PowerShell Direct and a changed guest boot time. On a confirmed reboot it resumes the same node
-  with the same solution version and a fresh ARM token. Up to three reboot recoveries per node
-  are allowed independently of the download retry limit. A disconnect alone is not success.
-- `Validation` and `Deployment` delete a `deploymentSettings` resource left in a `Failed` state before
-  resubmitting, because otherwise Azure returns the previous failure forever.
+  PowerShell Direct, a changed guest boot time, and a responsive Arc bootstrap service. It then
+  resumes the same node with the same solution version and a fresh ARM token. Up to three
+  reboot recoveries per node are allowed independently of the download retry limit. The host
+  stops waiting on an interactive prompt or after three hours per invocation, and does not
+  assume a guest update was cancelled. A disconnect alone is not success.
+- `Deployment` waits for an existing Azure deployment of the same nodes and records a successful
+  portal resume without submitting again. Failed settings are preserved for Azure recovery.
+  `-ResetFailedDeploymentSettings` explicitly opts into deleting those settings for a fresh
+  submission; it does not reset an active or successful deployment.

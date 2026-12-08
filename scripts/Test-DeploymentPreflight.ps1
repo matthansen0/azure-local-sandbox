@@ -84,6 +84,35 @@ function Add-ArcPlatformUpdateCheck {
     }
 }
 
+function Add-HostAutoShutdownCheck {
+    param(
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$ResourceGroupName
+    )
+
+    $hostInfo = Invoke-RestMethod -UseBasicParsing -Headers @{ Metadata = 'true' } -TimeoutSec 10 `
+        -Uri 'http://169.254.169.254/metadata/instance/compute?api-version=2021-02-01'
+    if ($hostInfo.subscriptionId -ne $SubscriptionId -or $hostInfo.resourceGroupName -ne $ResourceGroupName) {
+        Add-PreflightCheck -Name 'Azure VM auto-shutdown' -Passed $false -Detail 'VM metadata differs from the lab deployment context.'
+        return
+    }
+
+    $scheduleName = [uri]::EscapeDataString("shutdown-computevm-$($hostInfo.name)")
+    $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.DevTestLab/schedules/${scheduleName}?api-version=2018-09-15"
+    $response = Invoke-AzRestMethod -Method GET -Path $path -ErrorAction Stop
+    if ($response.StatusCode -eq 404) {
+        Add-PreflightCheck -Name 'Azure VM auto-shutdown' -Passed $true -Detail 'No standard schedule found. External automation is not checked.'
+    }
+    elseif ($response.StatusCode -eq 200) {
+        $schedule = ($response.Content | ConvertFrom-Json).properties
+        Add-PreflightCheck -Name 'Azure VM auto-shutdown' -Passed ($schedule.status -eq 'Disabled') `
+            -Detail $(if ($schedule.status -eq 'Disabled') { 'The standard schedule is disabled. External automation is not checked.' } else { "Schedule '$scheduleName' is $($schedule.status). Disable it for the deployment window before continuing." })
+    }
+    else {
+        Write-Warning "Cannot check Azure VM auto-shutdown (HTTP $($response.StatusCode)). Confirm the host is exempt from scheduled shutdowns before deploying."
+    }
+}
+
 function Resolve-ArcSolutionVersion {
     param(
         [Parameter(Mandatory)][string]$IsoFileName,
@@ -295,6 +324,15 @@ if ($signedIn) {
         -Passed ([bool]$resourceGroupReadable) `
         -Detail $(if ($resourceGroupReadable) { $context.resourceGroupName } else { "Cannot read '$($context.resourceGroupName)'; the managed identity may lack a role assignment" })
 
+    if ($subscriptionMatches -and $resourceGroupReadable) {
+        try {
+            Add-HostAutoShutdownCheck -SubscriptionId $context.subscriptionId -ResourceGroupName $context.resourceGroupName
+        }
+        catch {
+            Add-PreflightCheck -Name 'Azure VM auto-shutdown' -Passed $false -Detail $_.Exception.Message
+        }
+    }
+
     if ($subscriptionMatches -and $regionSupported -and -not $SkipArcPlatformUpdateCheck) {
         if ($ArcIsoFileName) {
             try {
@@ -344,11 +382,19 @@ if ($signedIn) {
                 -Detail "Purge of '$keyVaultName' returned '$purgeStatus'. $purgeInstruction"
         }
     }
-    else {
+    elseif ($vaultBlocked -or ($deletedVaultResponse -and $deletedVaultResponse.StatusCode -eq 404)) {
         Add-PreflightCheck `
             -Name 'Key vault name available' `
             -Passed (-not $vaultBlocked) `
             -Detail $(if ($vaultBlocked) { "'$keyVaultName' is soft-deleted in '$($context.azureLocation)'. $purgeInstruction" } else { $keyVaultName })
+    }
+    elseif ($deletedVaultResponse -and $deletedVaultResponse.StatusCode -eq 403 -and -not $PurgeSoftDeletedKeyVault) {
+        Write-Warning "The host identity cannot verify soft-deleted vault '$keyVaultName' at subscription scope. Check it with a subscription administrator if this resource group was rebuilt."
+    }
+    else {
+        $vaultStatus = if ($deletedVaultResponse) { $deletedVaultResponse.StatusCode } else { 'no response' }
+        Add-PreflightCheck -Name 'Key vault name available' -Passed $false `
+            -Detail "Could not verify '$keyVaultName' (HTTP $vaultStatus)."
     }
 }
 

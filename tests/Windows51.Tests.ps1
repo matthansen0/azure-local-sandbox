@@ -355,6 +355,146 @@ Describe 'Host script execution under Windows PowerShell' -Skip:([System.Environ
         }
     }
 
+    It 'uses only zones that the subscription can deploy the high-performance SKUs in' {
+        Set-StrictMode -Version Latest
+        $deployAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repoRoot 'scripts\Deploy.ps1'), [ref]$null, [ref]$null
+        )
+        $zoneFunction = $deployAst.EndBlock.Statements | Where-Object {
+            $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Get-AvailableSkuZone'
+        }
+        $zoneFunction | Should -Not -BeNullOrEmpty
+        . ([scriptblock]::Create($zoneFunction.Extent.Text))
+
+        $sku = ConvertFrom-Json '{"locationInfo":[{"location":"centralus","zones":["1","2","3"]}],"restrictions":[{"type":"Zone","restrictionInfo":{"locations":["centralus"],"zones":["1"]}},{"type":"Zone","restrictionInfo":{"locations":["eastus"],"zones":["2"]}}]}'
+        $zones = @(Get-AvailableSkuZone -Sku $sku -Region centralus)
+        ($zones -join ',') | Should -Be '2,3'
+
+        $sku.restrictions += ConvertFrom-Json '{"type":"Location","restrictionInfo":{"locations":["centralus"]}}'
+        @(Get-AvailableSkuZone -Sku $sku -Region centralus).Count | Should -Be 0
+    }
+
+    It 'handles high-performance host provisioning for <Scenario>' -TestCases @(
+        @{ Scenario = 'a new host'; VmSize = $null; DiskIops = 10000; ExpectedZone = '2'; ExpectedImage = '2030.02.01'; ExpectedError = $null }
+        @{ Scenario = 'a retry against a matching host'; VmSize = 'Standard_E64s_v6'; DiskIops = 10000; ExpectedZone = '3'; ExpectedImage = '2030.01.01'; ExpectedError = $null }
+        @{ Scenario = 'a standard host'; VmSize = 'Standard_E32s_v6'; DiskIops = 10000; ExpectedError = '*cannot convert*Expected a zonal*' }
+        @{ Scenario = 'a disk with different provisioned IOPS'; VmSize = 'Standard_E64s_v6'; DiskIops = 5000; ExpectedError = '*Disk at LUN 0 does not match*' }
+    ) {
+        param($VmSize, $DiskIops, $ExpectedZone, $ExpectedImage, $ExpectedError)
+
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+        $deployAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repoRoot 'scripts\Deploy.ps1'), [ref]$null, [ref]$null
+        )
+        $statements = $deployAst.EndBlock.Statements
+        foreach ($helper in $statements | Where-Object {
+                $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $_.Name -in @('Get-AvailableSkuZone', 'Get-ExistingHighPerformanceHost')
+            }) {
+            . ([scriptblock]::Create($helper.Extent.Text))
+        }
+        $start = ($statements | Where-Object { $_.Extent.Text -like '$env:AZURE_LOCAL_SANDBOX_SOURCE_URI = *' }).Extent.EndOffset
+        $end = ($statements | Where-Object { $_.Extent.Text -like '$env:AZURE_LOCAL_SANDBOX_HOST_IMAGE_VERSION = *' }).Extent.StartOffset
+        $selectStorage = [scriptblock]::Create($deployAst.Extent.Text.Substring($start, $end - $start))
+
+        $Location = 'centralus'
+        $ResourceGroupName = 'rg-test'
+        $selectedVmSize = 'Standard_E64s_v6'
+        $HighPerformanceStorage = $true
+        $HostImageVersion = ''
+        $dependencies = @{ OuterHostImage = @{ Publisher = 'test'; Offer = 'test'; Sku = 'test' } }
+        $computeScope = '/subscriptions/test/resourceGroups/rg-test/providers/Microsoft.Compute'
+        $diskCalls = [System.Collections.Generic.List[string]]::new()
+
+        function Write-Step { param([string]$Message) }
+        function Invoke-AzureCli {
+            param([string[]]$Arguments, [switch]$ParseJson)
+
+            switch ($Arguments[0..1] -join ' ') {
+                'group exists' { $true }
+                'vm list' {
+                    if ($VmSize) {
+                        [pscustomobject]@{
+                            name         = 'LocalBox-Client'
+                            id           = "$computeScope/virtualMachines/LocalBox-Client"
+                            size         = $VmSize
+                            location     = $Location
+                            zone         = '3'
+                            imageVersion = '2030.01.01'
+                            dataDisks    = @(0..7 | ForEach-Object {
+                                [pscustomobject]@{ lun = $_; id = "$computeScope/disks/LocalBox-Client-performance-data-$_"; caching = 'None' }
+                            })
+                        }
+                    }
+                }
+                'rest --method' {
+                    $url = $Arguments[$Arguments.IndexOf('--url') + 1]
+                    $url | Should -Match "^$computeScope/disks/LocalBox-Client-performance-data-[0-7]\?api-version="
+                    $diskCalls.Add($url)
+                    [pscustomobject]@{ sku = 'PremiumV2_LRS'; location = $Location; zone = '3'; size = 1024; iops = $DiskIops; throughput = 400 }
+                }
+                'vm list-skus' {
+                    if ($VmSize) { throw 'A retry must not try to select a new zone.' }
+                    $isVmSku = $Arguments -contains 'virtualMachines'
+                    [pscustomobject]@{
+                        name         = if ($isVmSku) { $selectedVmSize } else { 'PremiumV2_LRS' }
+                        locationInfo = @([pscustomobject]@{ location = $Location; zones = if ($isVmSku) { @('1', '2') } else { @('2', '3') } })
+                        restrictions = @()
+                    }
+                }
+                'vm image' {
+                    if ($VmSize) { throw 'A retry must not try to select a new image.' }
+                    '2030.02.01'
+                }
+                default { throw "Unexpected Azure CLI call: $Arguments" }
+            }
+        }
+
+        if ($ExpectedError) {
+            { . $selectStorage } | Should -Throw -ExpectedMessage $ExpectedError
+        }
+        else {
+            . $selectStorage
+            $storageZoneArgument | Should -Be "storageAvailabilityZone=$ExpectedZone"
+            $HostImageVersion | Should -Be $ExpectedImage
+            if ($VmSize) {
+                $diskCalls.Count | Should -Be 8
+                ($diskCalls | Sort-Object -Unique).Count | Should -Be 8
+            }
+        }
+    }
+
+    It 'fails preflight when Azure native auto-shutdown is enabled' {
+        $preflightAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repoRoot 'scripts\Test-DeploymentPreflight.ps1'), [ref]$null, [ref]$null
+        )
+        foreach ($functionAst in $preflightAst.FindAll({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -in @('Add-PreflightCheck', 'Add-HostAutoShutdownCheck')
+            }, $true)) {
+            . ([scriptblock]::Create($functionAst.Extent.Text))
+        }
+
+        $results = [System.Collections.Generic.List[object]]::new()
+        function Invoke-RestMethod {
+            param([switch]$UseBasicParsing, [hashtable]$Headers, [int]$TimeoutSec, [string]$Uri)
+            [pscustomobject]@{ subscriptionId = 'test-subscription'; resourceGroupName = 'rg-test'; name = 'LocalBox-Client' }
+        }
+        function Invoke-AzRestMethod {
+            [CmdletBinding()]
+            param([string]$Method, [string]$Path)
+            $Path | Should -Match '/schedules/shutdown-computevm-LocalBox-Client\?'
+            [pscustomobject]@{ StatusCode = 200; Content = '{"properties":{"status":"Enabled"}}' }
+        }
+
+        Add-HostAutoShutdownCheck -SubscriptionId 'test-subscription' -ResourceGroupName 'rg-test'
+        $results.Count | Should -Be 1
+        $results[0].Passed | Should -BeFalse
+        $results[0].Detail | Should -Match 'Enabled'
+    }
+
     It 'selects a compatible same-release Arc patch or fails when none is available (<Scenario>)' -TestCases @(
         @{ Scenario = 'multiple release and patch options'; HasEligible = $true }
         @{ Scenario = 'only a downgrade and a newer release'; HasEligible = $false }
@@ -406,22 +546,22 @@ Describe 'Host script execution under Windows PowerShell' -Skip:([System.Environ
     }
 
     It 'handles an Arc initialization transport failure when <Scenario>' -TestCases @(
-        @{ Scenario = 'the guest reboots'; TransportId = '2100,PSSessionStateBroken'; Rebooted = $true; ExpectedError = $null }
-        @{ Scenario = 'the boot time does not change'; TransportId = '2100,PSSessionStateBroken'; Rebooted = $false; ExpectedError = '*could not confirm a guest reboot*' }
-        @{ Scenario = 'a different transport failure occurs'; TransportId = 'OtherTransportFailure'; Rebooted = $true; ExpectedError = '*Simulated transport failure*' }
+        @{ Scenario = 'the guest reboots'; Code = 2100; Message = 'Simulated transport failure'; Rebooted = $true; ExpectedError = $null }
+        @{ Scenario = 'the socket closes without a confirmed reboot'; Code = 0; Message = 'The Hyper-V socket target process has ended.'; Rebooted = $false; ExpectedError = '*could not confirm a guest reboot*' }
+        @{ Scenario = 'a different transport failure occurs'; Code = 0; Message = 'Simulated transport failure'; Rebooted = $true; ExpectedError = '*Simulated transport failure*' }
     ) {
-        param([string]$TransportId, [bool]$Rebooted, [string]$ExpectedError)
+        param([int]$Code, [string]$Message, [bool]$Rebooted, [string]$ExpectedError)
 
         Set-StrictMode -Version Latest
         $registrationAst = [System.Management.Automation.Language.Parser]::ParseFile(
             (Join-Path $repoRoot 'scripts\Register-AzureLocalNodes.ps1'), [ref]$null, [ref]$null
         )
-        $restartFunction = $registrationAst.Find({
-                param($node)
-                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -eq 'Wait-ArcNodeRestart'
-            }, $true)
-        . ([scriptblock]::Create($restartFunction.Extent.Text))
+        foreach ($helper in $registrationAst.EndBlock.Statements | Where-Object {
+                $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $_.Name -in @('Wait-ArcNodeRestart', 'Receive-ArcInitializationJob')
+            }) {
+            . ([scriptblock]::Create($helper.Extent.Text))
+        }
         $registrationLoop = $registrationAst.Find({
                 param($node)
                 $node -is [System.Management.Automation.Language.ForStatementAst] -and
@@ -439,12 +579,19 @@ Describe 'Host script execution under Windows PowerShell' -Skip:([System.Environ
         $rebootCount = 0
         $initializationResult = $null
 
-        function Get-Date { $started.AddMinutes(15 * $state.Sleeps) }
+        function Get-Date {
+            if ($Rebooted) { return $started.AddSeconds(10 * $state.Sleeps) }
+            return $started.AddMinutes(15 * $state.Sleeps)
+        }
         function Start-Sleep { param([int]$Seconds) $state.Sleeps++ }
         function Write-Step { param([string]$Message) }
         function Get-ArcNodeBootTime {
-            param([string]$VirtualMachineName, [PSCredential]$Credential)
+            param([string]$VirtualMachineName, [PSCredential]$Credential, [switch]$RequireBootstrapService)
             $state.Queries++
+            if ($Rebooted -and $state.Queries -eq 2) {
+                throw [System.Management.Automation.Remoting.PSRemotingDataStructureException]::new('Guest is still booting.')
+            }
+            if ($Rebooted -and $state.Queries -eq 3 -and $RequireBootstrapService) { return }
             if ($Rebooted -and $state.Queries -ge 3) { return $started.AddMinutes(1) }
             return $started
         }
@@ -456,27 +603,81 @@ Describe 'Host script execution under Windows PowerShell' -Skip:([System.Environ
         function ConvertFrom-SecureToken { param([string]$Token) $Token }
         function Invoke-Command {
             [CmdletBinding()]
-            param([string]$VMName, [PSCredential]$Credential, [object[]]$ArgumentList, [scriptblock]$ScriptBlock)
+            param([string]$VMName, [PSCredential]$Credential, [object[]]$ArgumentList, [scriptblock]$ScriptBlock, [switch]$AsJob)
+            if (-not $AsJob) { throw 'Expected an asynchronous initialization.' }
             $state.Arguments.Add($ArgumentList)
+            return $testJob
+        }
+        function Remove-Job { param($Job, [switch]$Force) }
+        function Receive-Job {
+            [CmdletBinding()]
+            param([System.Management.Automation.Job]$Job)
             if ($state.Arguments.Count -eq 1) {
-                $exception = [System.Management.Automation.Remoting.PSRemotingTransportException]::new('Simulated transport failure')
-                $record = [System.Management.Automation.ErrorRecord]::new($exception, $TransportId, 'OpenError', $VMName)
+                $exception = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message)
+                $exception.ErrorCode = $Code
+                $record = [System.Management.Automation.ErrorRecord]::new($exception, "$Code,PSSessionStateBroken", 'OpenError', $nodeConfiguration.Name)
                 $PSCmdlet.ThrowTerminatingError($record)
             }
+            Microsoft.PowerShell.Core\Receive-Job -Job $Job -ErrorAction Stop
         }
 
         $runInitialization = [scriptblock]::Create($registrationLoop.Extent.Text)
-        if ($ExpectedError) {
-            { & $runInitialization } | Should -Throw -ExpectedMessage $ExpectedError
-            $state.Tokens | Should -Be 1
-            $state.Arguments.Count | Should -Be 1
+        $testJob = Start-Job -ScriptBlock { 'guest bootstrap output' }
+        try {
+            (Wait-Job -Job $testJob -Timeout 30).State | Should -Be 'Completed'
+            if ($ExpectedError) {
+                { & $runInitialization } | Should -Throw -ExpectedMessage $ExpectedError
+                $state.Tokens | Should -Be 1
+                $state.Arguments.Count | Should -Be 1
+            }
+            else {
+                (& $runInitialization) | Should -Be 'guest bootstrap output'
+                $state.Arguments.Count | Should -Be 2
+                $state.Sleeps | Should -Be 2
+                $state.Arguments[0][1] | Should -Be 'test-token-1'
+                $state.Arguments[1][1] | Should -Be 'test-token-2'
+                $state.Arguments[1][3] | Should -Be $state.Arguments[0][3]
+            }
+        }
+        finally {
+            Microsoft.PowerShell.Core\Remove-Job -Job $testJob -Force
+        }
+    }
+
+    It 'guards cloud retries and adopts a reported success (<Scenario>)' -TestCases @(
+        @{ Scenario = 'the portal is resuming'; Provisioning = 'Provisioning'; Reported = 'InProgress'; Expected = 'Wait' }
+        @{ Scenario = 'the portal already completed'; Provisioning = 'Succeeded'; Reported = 'Success'; Expected = 'Reuse' }
+        @{ Scenario = 'the previous operation failed'; Provisioning = 'Failed'; Reported = 'Cancelled'; Expected = 'Blocked' }
+    ) {
+        param([string]$Provisioning, [string]$Reported, [string]$Expected)
+
+        $cloudAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repoRoot 'scripts\Deploy-AzureLocal.ps1'), [ref]$null, [ref]$null
+        )
+        $actionFunction = $cloudAst.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Get-CloudDeploymentAction'
+            }, $true)
+        . ([scriptblock]::Create($actionFunction.Extent.Text))
+
+        $nodes = @('/machines/host1', '/machines/host2')
+        $settings = @{
+            provisioningState  = $Provisioning
+            deploymentMode     = 'Deploy'
+            arcNodeResourceIds = @($nodes[1], $nodes[0])
+            reportedProperties = @{ deploymentStatus = @{ status = $Reported } }
+        }
+        if ($Expected -eq 'Blocked') {
+            { Get-CloudDeploymentAction -Settings $settings -Mode Deploy -NodeIds $nodes } |
+                Should -Throw -ExpectedMessage '*Use Resume deployment in Azure*'
+            Get-CloudDeploymentAction -Settings $settings -Mode Deploy -NodeIds $nodes -AllowReset |
+                Should -Be 'Reset'
         }
         else {
-            & $runInitialization
-            $state.Arguments.Count | Should -Be 2
-            $state.Arguments[0][1] | Should -Be 'test-token-1'
-            $state.Arguments[1][1] | Should -Be 'test-token-2'
-            $state.Arguments[1][3] | Should -Be $state.Arguments[0][3]
+            Get-CloudDeploymentAction -Settings $settings -Mode Deploy -NodeIds $nodes | Should -Be $Expected
+            { Get-CloudDeploymentAction -Settings $settings -Mode Deploy -NodeIds @('/machines/another1', '/machines/another2') } |
+                Should -Throw -ExpectedMessage '*different set of Arc nodes*'
         }
     }
 

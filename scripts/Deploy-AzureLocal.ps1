@@ -29,6 +29,8 @@ param(
     # Purging is irreversible, so a blocking vault is reported rather than removed unless this is set.
     [switch]$PurgeSoftDeletedKeyVault,
 
+    [switch]$ResetFailedDeploymentSettings,
+
     [switch]$GenerateParametersOnly
 )
 
@@ -51,6 +53,62 @@ function Write-Step {
     )
 
     Write-Information "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] $Message" -InformationAction Continue
+}
+
+function Get-SandboxArmResource {
+    param([Parameter(Mandatory)][string]$Path)
+
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $response = Invoke-AzRestMethod -Method GET -Path $Path -ErrorAction Stop
+        if ($response.StatusCode -eq 200) {
+            return ($response.Content | ConvertFrom-Json).properties
+        }
+        if ($response.StatusCode -eq 404) {
+            return
+        }
+        if ($attempt -eq 3 -or $response.StatusCode -notin @(408, 429, 500, 502, 503, 504)) {
+            throw "ARM GET '$Path' returned HTTP $($response.StatusCode)."
+        }
+        Write-Warning "ARM GET '$Path' returned HTTP $($response.StatusCode); retrying."
+        Start-Sleep -Seconds (10 * $attempt)
+    }
+}
+
+function Get-CloudDeploymentAction {
+    param(
+        $Settings,
+        [Parameter(Mandatory)][string]$Mode,
+        [Parameter(Mandatory)][string[]]$NodeIds,
+        [switch]$AllowReset
+    )
+
+    if (-not $Settings) { return 'Submit' }
+    if (@(Compare-Object -ReferenceObject $NodeIds -DifferenceObject @($Settings.arcNodeResourceIds)).Count -gt 0) {
+        throw 'Existing Azure Local deployment settings belong to a different set of Arc nodes.'
+    }
+
+    $state = $Settings.provisioningState
+    if ($state -in @('Accepted', 'Creating', 'Updating', 'Running', 'Provisioning')) {
+        if ($Mode -eq 'Deploy' -and $Settings.deploymentMode -eq 'Deploy') { return 'Wait' }
+        throw "Azure Local $($Settings.deploymentMode) is already in progress. Let that operation finish before running $Mode."
+    }
+    if ($state -in @('Failed', 'Canceled', 'Cancelled')) {
+        if ($AllowReset) { return 'Reset' }
+        throw 'Azure Local deployment settings are failed or cancelled. Use Resume deployment in Azure if available. Only use -ResetFailedDeploymentSettings when a fresh submission is intended.'
+    }
+    if ($state -ne 'Succeeded') {
+        throw "Existing Azure Local deployment settings are in state '$state'. No new operation was submitted."
+    }
+    if ($Settings.deploymentMode -eq 'Deploy') {
+        if ($Mode -eq 'Deploy' -and $Settings.reportedProperties.deploymentStatus.status -in @('Success', 'Succeeded')) {
+            return 'Reuse'
+        }
+        throw 'Azure already has Deploy settings for this cluster. No new operation was submitted.'
+    }
+    if ($Settings.deploymentMode -ne 'Validate') {
+        throw "Azure Local deployment settings have an unexpected mode '$($Settings.deploymentMode)'."
+    }
+    return 'Submit'
 }
 
 function Install-NuGetProvider {
@@ -374,7 +432,7 @@ $templatePath = Join-Path $ArtifactsPath 'azure-local-create-cluster.json'
 $templateDownloadPath = "${templatePath}.download"
 try {
     Write-Step 'Downloading the pinned Azure Local Quickstart template...'
-    Invoke-WebRequest -Uri $TemplateUri -OutFile $templateDownloadPath -UseBasicParsing
+    Invoke-WebRequest -Uri $TemplateUri -OutFile $templateDownloadPath -UseBasicParsing -TimeoutSec 120
     $template = Get-Content -LiteralPath $templateDownloadPath -Raw | ConvertFrom-Json
 
     $requiredTemplateParameters = @(
@@ -452,42 +510,97 @@ else {
     'azure-local-deploy'
 }
 
-# A deploymentSettings child resource left in Failed state makes every later attempt return that same
-# failure, so the previous attempt is removed before a new one is submitted.
 $deploymentSettingsPath = "/subscriptions/$($context.subscriptionId)/resourceGroups/$($context.resourceGroupName)" +
     "/providers/Microsoft.AzureStackHCI/clusters/$($deploymentParameters.clusterName)/deploymentSettings/default?api-version=2024-04-01"
-$existingSettings = Invoke-AzRestMethod -Method GET -Path $deploymentSettingsPath -ErrorAction SilentlyContinue
-if ($existingSettings -and $existingSettings.StatusCode -eq 200 -and
-    ($existingSettings.Content | ConvertFrom-Json).properties.provisioningState -eq 'Failed') {
-    Write-Step 'Removing the failed deployment settings left by the previous attempt...'
-    $null = Invoke-AzRestMethod -Method DELETE -Path $deploymentSettingsPath
-
-    $removalDeadline = (Get-Date).AddMinutes(20)
-    while ($true) {
-        $probe = Invoke-AzRestMethod -Method GET -Path $deploymentSettingsPath -ErrorAction SilentlyContinue
-        if (-not $probe -or $probe.StatusCode -eq 404) {
-            break
+$existingSettings = Get-SandboxArmResource -Path $deploymentSettingsPath
+$action = Get-CloudDeploymentAction -Settings $existingSettings -Mode $Mode `
+    -NodeIds $deploymentParameters.arcNodeResourceIds -AllowReset:$ResetFailedDeploymentSettings
+if ($action -eq 'Wait') {
+    Write-Step 'An Azure Local deployment is already running. Waiting for Azure without resubmitting it.'
+    $waitDeadline = (Get-Date).AddHours(6)
+    do {
+        if ((Get-Date) -ge $waitDeadline) {
+            throw 'Azure Local is still running after six hours of monitoring. Check Azure before resuming; no new deployment was submitted.'
         }
-        if ((Get-Date) -ge $removalDeadline) {
-            throw "The failed deployment settings on cluster '$($deploymentParameters.clusterName)' were not removed within 20 minutes."
+        Start-Sleep -Seconds 60
+        $existingSettings = Get-SandboxArmResource -Path $deploymentSettingsPath
+        if (-not $existingSettings) {
+            throw 'The active Azure Local deployment settings disappeared. No new deployment was submitted.'
         }
-        Start-Sleep -Seconds 20
+        $action = Get-CloudDeploymentAction -Settings $existingSettings -Mode $Mode -NodeIds $deploymentParameters.arcNodeResourceIds
+    } while ($action -eq 'Wait')
+    if ($action -ne 'Reuse') {
+        throw 'The monitored Azure Local deployment did not complete successfully.'
     }
 }
 
-Write-Step "Submitting deployment '$deploymentName' in $($context.resourceGroupName). Azure Local $Mode runs for a few hours; follow the deployment in the portal."
-$deployment = New-AzResourceGroupDeployment `
-    -Name $deploymentName `
-    -ResourceGroupName $context.resourceGroupName `
-    -TemplateFile $templatePath `
-    -TemplateParameterObject $deploymentParameters `
-    -Mode Incremental `
-    -ErrorAction Stop
+$correlationId = $null
+$completionSource = 'DeploymentSettings'
+if ($action -eq 'Reuse') {
+    Write-Step "Azure reports the existing deployment for '$($deploymentParameters.clusterName)' succeeded; recording completion without resubmitting."
+    $deploymentName = $null
+}
+else {
+    $arcDeadline = (Get-Date).AddMinutes(10)
+    do {
+        $disconnectedNodes = @(
+            foreach ($nodeId in $deploymentParameters.arcNodeResourceIds) {
+                $node = Get-SandboxArmResource -Path "${nodeId}?api-version=2024-07-10"
+                if (-not $node -or $node.status -ne 'Connected') { Split-Path -Leaf $nodeId }
+            }
+        )
+        if ($disconnectedNodes.Count -eq 0) { break }
+        if ((Get-Date) -ge $arcDeadline) {
+            throw "Azure Arc did not report Connected within 10 minutes for: $($disconnectedNodes -join ', '). No deployment was submitted."
+        }
+        Write-Step "Waiting for Azure Arc connectivity: $($disconnectedNodes -join ', ')."
+        Start-Sleep -Seconds 30
+    } while ($true)
 
-Write-Step "Deployment '$deploymentName' finished with state '$($deployment.ProvisioningState)'."
+    $existingSettings = Get-SandboxArmResource -Path $deploymentSettingsPath
+    $currentAction = Get-CloudDeploymentAction -Settings $existingSettings -Mode $Mode `
+        -NodeIds $deploymentParameters.arcNodeResourceIds -AllowReset:$ResetFailedDeploymentSettings
+    if ($currentAction -ne $action) {
+        throw 'Cloud deployment state changed while checking node connectivity. Rerun to use the current state. No deployment was submitted.'
+    }
+    $deploymentPath = "/subscriptions/$($context.subscriptionId)/resourceGroups/$($context.resourceGroupName)" +
+        "/providers/Microsoft.Resources/deployments/${deploymentName}?api-version=2022-09-01"
+    $previousDeployment = Get-SandboxArmResource -Path $deploymentPath
+    if ($previousDeployment -and $previousDeployment.provisioningState -notin @('Succeeded', 'Failed', 'Canceled', 'Cancelled')) {
+        throw "Resource group deployment '$deploymentName' is still in state '$($previousDeployment.provisioningState)'. No new deployment was submitted."
+    }
 
-if ($deployment.ProvisioningState -ne 'Succeeded') {
-    throw "Azure Local $Mode deployment finished in state '$($deployment.ProvisioningState)'."
+    if ($action -eq 'Reset') {
+        Write-Step 'Removing the failed deployment settings left by the previous attempt...'
+        $deletion = Invoke-AzRestMethod -Method DELETE -Path $deploymentSettingsPath -ErrorAction Stop
+        if ($deletion.StatusCode -notin @(200, 202, 204)) {
+            throw "Removing the failed Azure Local deployment settings returned HTTP $($deletion.StatusCode)."
+        }
+
+        $removalDeadline = (Get-Date).AddMinutes(20)
+        while (Get-SandboxArmResource -Path $deploymentSettingsPath) {
+            if ((Get-Date) -ge $removalDeadline) {
+                throw "The failed deployment settings on cluster '$($deploymentParameters.clusterName)' were not removed within 20 minutes."
+            }
+            Start-Sleep -Seconds 20
+        }
+    }
+
+    Write-Step "Submitting deployment '$deploymentName' in $($context.resourceGroupName). Azure Local $Mode runs for a few hours; follow the deployment in the portal."
+    $deployment = New-AzResourceGroupDeployment `
+        -Name $deploymentName `
+        -ResourceGroupName $context.resourceGroupName `
+        -TemplateFile $templatePath `
+        -TemplateParameterObject $deploymentParameters `
+        -Mode Incremental `
+        -ErrorAction Stop
+
+    Write-Step "Deployment '$deploymentName' finished with state '$($deployment.ProvisioningState)'."
+    if ($deployment.ProvisioningState -ne 'Succeeded') {
+        throw "Azure Local $Mode deployment finished in state '$($deployment.ProvisioningState)'."
+    }
+    $correlationId = $deployment.CorrelationId
+    $completionSource = 'ResourceGroupDeployment'
 }
 
 $stateFile = 'C:\AzureLocalSandbox\State\azure-local-deployment.json'
@@ -495,8 +608,9 @@ $stateFile = 'C:\AzureLocalSandbox\State\azure-local-deployment.json'
     phase             = if ($Mode -eq 'Validate') { 'AzureLocalValidated' } else { 'AzureLocalDeployed' }
     mode              = $Mode
     deploymentName    = $deploymentName
-    provisioningState = $deployment.ProvisioningState
-    correlationId     = $deployment.CorrelationId
+    provisioningState = 'Succeeded'
+    correlationId      = $correlationId
+    completionSource   = $completionSource
     templateUri       = $TemplateUri.AbsoluteUri
     templateSha256    = $templateHash
     updatedAt         = (Get-Date).ToUniversalTime().ToString('o')

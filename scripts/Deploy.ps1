@@ -12,8 +12,10 @@ param(
     [ValidateSet('Auto', 'Developer', 'Basic', 'Standard')]
     [string]$BastionSku = 'Auto',
 
-    [ValidateSet('Standard_E32s_v5', 'Standard_E32s_v6')]
-    [string]$VmSize = 'Standard_E32s_v6',
+    [ValidateSet('Standard_E32s_v5', 'Standard_E32s_v6', 'Standard_E48s_v6', 'Standard_E64s_v6')]
+    [string]$VmSize,
+
+    [switch]$HighPerformanceStorage,
 
     [string]$HostImageVersion,
 
@@ -38,6 +40,11 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$selectedVmSize = if ($VmSize) { $VmSize } elseif ($HighPerformanceStorage) { 'Standard_E64s_v6' } else { 'Standard_E32s_v6' }
+if ($HighPerformanceStorage -and $selectedVmSize -ne 'Standard_E64s_v6') {
+    throw '-HighPerformanceStorage requires Standard_E64s_v6 to sustain 3,200 MB/s of uncached data disk throughput.'
+}
 
 function Write-Step {
     param(
@@ -67,6 +74,83 @@ function Invoke-AzureCli {
     }
 
     return $output
+}
+
+function Get-AvailableSkuZone {
+    param(
+        [Parameter(Mandatory)]$Sku,
+        [Parameter(Mandatory)][string]$Region
+    )
+
+    $regionInfo = $Sku.locationInfo | Where-Object Location -eq $Region | Select-Object -First 1
+    if (-not $regionInfo -or -not $regionInfo.PSObject.Properties['zones']) { return }
+
+    $blocked = [System.Collections.Generic.List[string]]::new()
+    foreach ($restriction in $Sku.restrictions) {
+        $infoProperty = $restriction.PSObject.Properties['restrictionInfo']
+        $info = if ($infoProperty) { $infoProperty.Value }
+        if ($info -and $info.PSObject.Properties['locations'] -and $info.locations -and $Region -notin $info.locations) {
+            continue
+        }
+        if ($restriction.type -ne 'Zone' -or -not $info -or -not $info.PSObject.Properties['zones'] -or -not $info.zones) {
+            return
+        }
+        foreach ($zone in $info.zones) {
+            $blocked.Add($zone)
+        }
+    }
+    $regionInfo.zones | Where-Object { $_ -in @('1', '2', '3') -and $_ -notin $blocked }
+}
+
+function Get-ExistingHighPerformanceHost {
+    param(
+        [Parameter(Mandatory)][string]$GroupName,
+        [Parameter(Mandatory)][string]$Region,
+        [Parameter(Mandatory)][string]$Size
+    )
+
+    if (-not (Invoke-AzureCli -Arguments @('group', 'exists', '--name', $GroupName) -ParseJson)) {
+        return
+    }
+
+    $existingVm = Invoke-AzureCli -Arguments @(
+        'vm', 'list', '--resource-group', $GroupName, '--only-show-errors', '--output', 'json',
+        '--query', '[].{name:name,id:id,location:location,zone:zones[0],size:hardwareProfile.vmSize,imageVersion:storageProfile.imageReference.version,dataDisks:storageProfile.dataDisks[].{lun:lun,caching:caching,id:managedDisk.id}}'
+    ) -ParseJson | Where-Object Name -eq 'LocalBox-Client'
+    if (-not $existingVm) {
+        return
+    }
+
+    $guidance = "-HighPerformanceStorage cannot convert the existing LocalBox-Client in '$GroupName'. Use a new resource group or retry with the original profile."
+    if ($existingVm.size -ne $Size -or $existingVm.location -ne $Region -or $existingVm.zone -notin @('1', '2', '3')) {
+        throw "$guidance Expected a zonal '$Size' VM in '$Region'."
+    }
+    if (@($existingVm.dataDisks).Count -ne 8) {
+        throw "$guidance Expected eight attached Premium SSD v2 data disks."
+    }
+    if (-not $existingVm.imageVersion -or $existingVm.imageVersion -eq 'latest') {
+        throw "$guidance The existing VM does not report an exact marketplace image version."
+    }
+
+    $diskScope = $existingVm.id -replace '/virtualMachines/[^/]+$', '/disks'
+    foreach ($lun in 0..7) {
+        $diskId = "$diskScope/LocalBox-Client-performance-data-$lun"
+        $attachment = $existingVm.dataDisks | Where-Object Lun -eq $lun
+        if (-not $attachment -or $attachment.id -ne $diskId -or $attachment.caching -ne 'None') {
+            throw "$guidance Unexpected disk attachment or caching at LUN $lun."
+        }
+
+        $disk = Invoke-AzureCli -Arguments @(
+            'rest', '--method', 'get', '--url', "${diskId}?api-version=2024-03-02", '--only-show-errors', '--output', 'json',
+            '--query', '{sku:sku.name,location:location,zone:zones[0],size:properties.diskSizeGB,iops:properties.diskIOPSReadWrite,throughput:properties.diskMBpsReadWrite}'
+        ) -ParseJson
+        if ($disk.sku -ne 'PremiumV2_LRS' -or $disk.location -ne $Region -or $disk.zone -ne $existingVm.zone -or
+            $disk.size -ne 1024 -or $disk.iops -ne 10000 -or $disk.throughput -ne 400) {
+            throw "$guidance Disk at LUN $lun does not match the requested high-performance profile."
+        }
+    }
+
+    return $existingVm
 }
 
 function Get-InstalledBicepVersion {
@@ -487,26 +571,66 @@ $env:AZURE_LOCAL_SANDBOX_SOURCE_SHA256 = Get-RemoteArtifactHash `
 $env:AZURE_LOCAL_SANDBOX_BOOTSTRAP_URI = $BootstrapScriptUri.AbsoluteUri
 $env:AZURE_LOCAL_SANDBOX_SOURCE_URI = $SourceArchiveUri.AbsoluteUri
 
-Write-Step "Checking $VmSize availability in $Location..."
-$availableSkus = @(
-    Invoke-AzureCli `
-        -Arguments @(
-            'vm', 'list-skus',
-            '--location', $Location,
-            '--resource-type', 'virtualMachines',
-            '--size', $VmSize,
-            '--all',
-            '--only-show-errors',
-            '--output', 'json'
-        ) `
-        -ParseJson
-)
+$existingHighPerformanceHost = $null
+if ($HighPerformanceStorage) {
+    $normalizedStorageRegion = $Location.Replace(' ', '')
+    $existingHighPerformanceHost = Get-ExistingHighPerformanceHost `
+        -GroupName $ResourceGroupName -Region $normalizedStorageRegion -Size $selectedVmSize
+}
 
-$availableSku = $availableSkus |
-    Where-Object { $_.name -eq $VmSize -and @($_.restrictions).Count -eq 0 } |
-    Select-Object -First 1
-if (-not $availableSku) {
-    throw "VM size '$VmSize' is not available without restrictions in '$Location'."
+if (-not $existingHighPerformanceHost) {
+    Write-Step "Checking $selectedVmSize availability in $Location..."
+    $availableSkus = @(
+        Invoke-AzureCli `
+            -Arguments @(
+                'vm', 'list-skus',
+                '--location', $Location,
+                '--resource-type', 'virtualMachines',
+                '--size', $selectedVmSize,
+                '--all',
+                '--only-show-errors',
+                '--output', 'json'
+            ) `
+            -ParseJson
+    )
+
+    $availableSku = $availableSkus |
+        Where-Object { $_.name -eq $selectedVmSize -and ($HighPerformanceStorage -or @($_.restrictions).Count -eq 0) } |
+        Select-Object -First 1
+    if (-not $availableSku) {
+        throw "VM size '$selectedVmSize' is not available without restrictions in '$Location'."
+    }
+}
+
+$storageZoneArgument = @()
+if ($HighPerformanceStorage) {
+    if ($existingHighPerformanceHost) {
+        $storageZone = $existingHighPerformanceHost.zone
+        if ($HostImageVersion -and $HostImageVersion -ne $existingHighPerformanceHost.imageVersion) {
+            throw "The existing LocalBox-Client uses image version '$($existingHighPerformanceHost.imageVersion)'. Omit -HostImageVersion or pass that version to retry."
+        }
+        $HostImageVersion = $existingHighPerformanceHost.imageVersion
+        Write-Step "Reusing the matching high-performance host in zone $storageZone."
+    }
+    else {
+        Write-Step "Checking Premium SSD v2 data disk availability in $Location..."
+        $diskSkus = Invoke-AzureCli -Arguments @(
+            'vm', 'list-skus', '--location', $Location, '--resource-type', 'disks',
+            '--all', '--only-show-errors', '--output', 'json'
+        ) -ParseJson
+        $diskZones = @(
+            foreach ($diskSku in ($diskSkus | Where-Object Name -eq 'PremiumV2_LRS')) {
+                Get-AvailableSkuZone -Sku $diskSku -Region $normalizedStorageRegion
+            }
+        )
+        $storageZone = Get-AvailableSkuZone -Sku $availableSku -Region $normalizedStorageRegion |
+            Where-Object { $_ -in $diskZones } | Sort-Object | Select-Object -First 1
+        if (-not $storageZone) {
+            throw "No availability zone in '$Location' supports both '$selectedVmSize' and Premium SSD v2 for this subscription. Choose a supported host region or omit -HighPerformanceStorage."
+        }
+    }
+    $storageZoneArgument = @("storageAvailabilityZone=$storageZone")
+    Write-Step "High-performance storage in zone ${storageZone}: eight 1-TiB Premium SSD v2 data disks at 10,000 IOPS and 400 MB/s each, without host caching. Compute and disk charges differ from the default profile."
 }
 
 if (-not $HostImageVersion) {
@@ -553,9 +677,10 @@ $commonArguments = @(
     "location=$Location",
     "azureLocalLocation=$AzureLocalLocation",
     "resourceGroupName=$ResourceGroupName",
-    "vmSize=$VmSize",
+    "vmSize=$selectedVmSize",
+    "highPerformanceStorage=$($HighPerformanceStorage.IsPresent.ToString().ToLowerInvariant())",
     "hostImageVersion=$HostImageVersion"
-)
+) + $storageZoneArgument
 
 function Invoke-SandboxTemplate {
     param(

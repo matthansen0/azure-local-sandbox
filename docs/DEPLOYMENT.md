@@ -12,7 +12,8 @@ Return to the [project overview](../README.md) or see the [stage contract](STAGE
 ### Azure
 
 - A subscription where you can register resource providers, create role assignments, and deploy resources. Subscription `Owner` is the simplest sandbox permission model.
-- Quota for `Standard_E32s_v5` or `Standard_E32s_v6` in the host region.
+- Quota for the selected host SKU: 32 vCPUs for the default `Standard_E32s_v6`, or
+  64 vCPUs for `Standard_E64s_v6` with `-HighPerformanceStorage`.
 - An Azure Local-supported registration region, which can differ from the host region.
 - Policies that allow VM extensions, managed identities, Key Vault, Storage, Hybrid Compute, Azure Local, and role assignments.
 - Direct outbound HTTPS access. Proxy and Azure Arc Gateway modes are not implemented.
@@ -112,6 +113,28 @@ for least-privilege access and verification.
 
 Pass `-BastionSku Developer`, `-BastionSku Basic`, or `-BastionSku Standard` to override the choice. The supported Developer regions are listed in [config/dependencies.psd1](../config/dependencies.psd1).
 
+### Optional higher storage performance
+
+For a **new** host, use `-HighPerformanceStorage` to select an E64s_v6 VM and eight
+1-TiB Premium SSD v2 data disks. This doubles the default profile's provisioned data disk
+limits to 80,000 IOPS and 3,200 MB/s, below the VM's limits. Preview first:
+
+```powershell
+./scripts/Deploy.ps1 `
+  -Mode WhatIf `
+  -Location centralus `
+  -AzureLocalLocation eastus `
+  -ResourceGroupName 'rg-azure-local-sandbox-fast' `
+  -HighPerformanceStorage
+```
+
+Change `-Mode WhatIf` to `-Mode Deploy` when ready. The wrapper picks a zone supporting both
+SKUs, or stops before provisioning if none is available. Check the region's E-family vCPU quota
+and the [cost comparison](../README.md#prerequisites) before deploying. To retry host provisioning,
+rerun with the same resource group, region, and flag. The wrapper reuses the existing zone and
+image version after verifying the VM and all eight disk attachments match. It will not convert
+a standard or mismatched host. See [storage sizing](TECHNICAL.md#host-storage-sizing).
+
 ### Monitoring
 
 The deployment creates its own Log Analytics workspace in the sandbox resource group and region, and onboards `LocalBox-Client` to it with the Azure Monitor Agent. Ingestion is capped at 5 GB per day and the rule collects only Critical, Error, and Warning events, never the `Security` channel. Override `logAnalyticsDailyQuotaGb` and `logAnalyticsRetentionInDays` in [infra/main.bicepparam](../infra/main.bicepparam), or set `deployMonitoring = false` to skip it.
@@ -151,6 +174,11 @@ both Hyper-V levels, configures AD DS, DNS, and routing, registers both nodes wi
 version, and invokes cloud validation.
 
 After validation succeeds, launch **Azure Local Sandbox Setup** again and choose **Deploy**. Completed stages and verified parent images are reused.
+
+To run validation and deployment in one go, choose **Deploy** at the initial setup prompt. Leave
+the deployment process running; disconnecting Remote Desktop is fine, but signing out or
+stopping the host ends the local process. Arrange a window without Azure or organization
+shutdown schedules before starting.
 
 Microsoft documents Azure Local cloud deployment as a 2.5 to 3 hour operation. Individual steps can take 40 to 50 minutes.
 
@@ -204,9 +232,10 @@ Run the preflight before committing hours to a run:
   -PreflightOnly
 ```
 
-This runs the host readiness checks and the Azure checks, then stops before any stage. It covers the
-managed-identity sign-in, the sandbox resource group, the Azure Local region, explicit denials of the
-Arc platform update lookup, and a soft-deleted key vault collision. Results are written to
+This runs the host readiness and Azure checks, then stops before any stage. It checks for the
+standard VM auto-shutdown schedule, managed identity and resource group access, the Azure Local
+region, explicit denials of the Arc platform update lookup, and a soft-deleted key vault when
+the identity can read it. Results are written to
 `C:\AzureLocalSandbox\State\preflight.json`.
 
 Include `-AzureLocalIsoPath` in a preflight-only run to check the automatic solution-version

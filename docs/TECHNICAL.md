@@ -130,17 +130,27 @@ IOPS and 1,696 MB/s, so the disks remain the limit and the VM has headroom on bo
 `Standard_E32s_v5` allows the same 51,200 IOPS but only 865 MB/s, which would waste about half the
 available disk throughput. That is the reason for the default.
 
+`Deploy.ps1 -HighPerformanceStorage` is a host provisioning profile with eight 1-TiB
+[Premium SSD v2 disks](https://learn.microsoft.com/azure/virtual-machines/disks-deploy-premium-v2)
+and an [E64s_v6 host](https://learn.microsoft.com/azure/virtual-machines/sizes/memory-optimized/esv6-series).
+Each data disk is provisioned at 10,000 IOPS / 400 MB/s, for **80,000 IOPS / 3,200 MB/s**
+aggregate, double the default. The VM's uncached limits for this disk type are 133,333 IOPS /
+3,969 MB/s. The disks and VM use the same availability zone. The wrapper accepts retries against
+a matching host and does not convert an existing standard host. These are provisioned limits,
+not measured nested-VM performance, and do not speed up work performed by the Azure Local service.
+
 On a fresh host, bootstrap builds `V:` from dedicated data disks. It excludes Windows boot and
 system disks even if Storage Spaces advertises unused space on them as poolable. Existing pools are
 left unchanged.
 
-Host caching is `ReadOnly` on the data disks and `ReadWrite` on the OS disk, matching the Azure defaults
+Host caching is `ReadOnly` on the default P30 data disks and `ReadWrite` on the OS disk, matching the Azure defaults
 and the documented recommendation. Reads that hit the host cache are served from host memory and local
 SSD and are not counted against the uncached ceiling above, so `ReadOnly` raises the effective total for
 the read-heavy phases such as parent image hashing and differencing disk reads. `ReadWrite` is not used
 on the data disks: it only completes a write once it reaches the cache, and Storage Spaces does not
 guarantee the flush that would make that safe across a host crash. Caching is unavailable on disks of
 4 TiB and larger, which is another reason the lab uses eight smaller disks rather than fewer large ones.
+Premium SSD v2 data disks do not support host caching; the high-performance profile leaves OS disk caching unchanged.
 
 ### Nested disk provisioning
 

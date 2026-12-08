@@ -9,12 +9,21 @@ param namePrefix string = 'localbox'
 @description('Name of the outer Azure VM that hosts the nested lab.')
 param vmName string = 'LocalBox-Client'
 
-@description('Azure VM size. These SKUs provide the 32 vCPUs and nested virtualization support required by the two-node lab.')
+@description('Azure VM size for standard storage. High-performance storage always uses E64s_v6.')
 @allowed([
   'Standard_E32s_v5'
   'Standard_E32s_v6'
+  'Standard_E48s_v6'
+  'Standard_E64s_v6'
 ])
 param vmSize string = 'Standard_E32s_v6'
+
+@description('Use zonal Premium SSD v2 data disks with provisioned performance.')
+param highPerformanceStorage bool = false
+
+@description('Availability zone shared by the new host and its Premium SSD v2 disks.')
+@allowed(['1', '2', '3'])
+param storageAvailabilityZone string = '1'
 
 @description('Exact Windows Server marketplace image version.')
 param imageVersion string
@@ -94,7 +103,7 @@ resource networkInterface 'Microsoft.Network/networkInterfaces@2024-05-01' = {
   location: location
   tags: tags
   properties: {
-    // Both permitted E32s SKUs support SR-IOV, which the Arc appliance image download and the nested
+    // The permitted SKUs support SR-IOV, which the Arc appliance image download and the nested
     // guest traffic both benefit from.
     enableAcceleratedNetworking: true
     ipConfigurations: [
@@ -111,16 +120,36 @@ resource networkInterface 'Microsoft.Network/networkInterfaces@2024-05-01' = {
   }
 }
 
+resource performanceDisks 'Microsoft.Compute/disks@2024-03-02' = [for diskIndex in range(0, dataDiskCount): if (highPerformanceStorage) {
+  name: '${vmName}-performance-data-${diskIndex}'
+  location: location
+  tags: tags
+  zones: [storageAvailabilityZone]
+  sku: {
+    name: 'PremiumV2_LRS'
+  }
+  properties: {
+    creationData: {
+      createOption: 'Empty'
+      logicalSectorSize: 512
+    }
+    diskSizeGB: dataDiskSizeGiB
+    diskIOPSReadWrite: 10000
+    diskMBpsReadWrite: 400
+  }
+}]
+
 resource virtualMachine 'Microsoft.Compute/virtualMachines@2024-07-01' = {
   name: vmName
   location: location
   tags: tags
+  zones: highPerformanceStorage ? [storageAvailabilityZone] : null
   identity: {
     type: 'SystemAssigned'
   }
   properties: {
     hardwareProfile: {
-      vmSize: vmSize
+      vmSize: highPerformanceStorage ? 'Standard_E64s_v6' : vmSize
     }
     networkProfile: {
       networkInterfaces: [
@@ -159,7 +188,16 @@ resource virtualMachine 'Microsoft.Compute/virtualMachines@2024-07-01' = {
           storageAccountType: 'Premium_LRS'
         }
       }
-      dataDisks: [for diskIndex in range(0, dataDiskCount): {
+      dataDisks: [for diskIndex in range(0, dataDiskCount): highPerformanceStorage ? {
+        name: '${vmName}-performance-data-${diskIndex}'
+        lun: diskIndex
+        caching: 'None'
+        createOption: 'Attach'
+        deleteOption: 'Delete'
+        managedDisk: {
+          id: performanceDisks[diskIndex]!.id
+        }
+      } : {
         name: '${vmName}-data-${diskIndex}'
         lun: diskIndex
         // ReadOnly host caching serves the read-heavy phases (parent image hashing, differencing disk

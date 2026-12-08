@@ -105,7 +105,8 @@ Custom immutable HTTPS artifact URLs can be supplied instead.
 ## Identity And Secrets
 
 - `LocalBox-Client` uses a system-assigned managed identity.
-- The identity receives sandbox-resource-group-scoped permissions required for registration and the maintained cluster template.
+- The template grants sandbox-resource-group-scoped permissions. Arc bootstrap's platform update
+  lookup is subscription-scoped and [requires a separate read grant](TROUBLESHOOTING.md#arc-registration-cannot-read-platform-updates).
 - Arc initialization uses a short-lived ARM token sent through PowerShell Direct.
 - Local and LCM passwords are passed to ARM as in-memory `SecureString` parameters.
 - State JSON does not contain credential values.
@@ -129,6 +130,10 @@ IOPS and 1,696 MB/s, so the disks remain the limit and the VM has headroom on bo
 `Standard_E32s_v5` allows the same 51,200 IOPS but only 865 MB/s, which would waste about half the
 available disk throughput. That is the reason for the default.
 
+On a fresh host, bootstrap builds `V:` from dedicated data disks. It excludes Windows boot and
+system disks even if Storage Spaces advertises unused space on them as poolable. Existing pools are
+left unchanged.
+
 Host caching is `ReadOnly` on the data disks and `ReadWrite` on the OS disk, matching the Azure defaults
 and the documented recommendation. Reads that hit the host cache are served from host memory and local
 SSD and are not counted against the uncached ceiling above, so `ReadOnly` raises the effective total for
@@ -136,6 +141,30 @@ the read-heavy phases such as parent image hashing and differencing disk reads. 
 on the data disks: it only completes a write once it reaches the cache, and Storage Spaces does not
 guarantee the flush that would make that safe across a host crash. Caching is unavailable on disks of
 4 TiB and larger, which is another reason the lab uses eight smaller disks rather than fewer large ones.
+
+### Nested disk provisioning
+
+New guest data and S2D disks are dynamically expanding VHDXs, as used in Microsoft's
+[virtual Azure Local deployment guide](https://learn.microsoft.com/en-us/azure/azure-local/deploy/deployment-virtual).
+Guest-visible capacities and BitLocker settings are unchanged. Existing VHDXs are reused, not
+converted. This avoids preallocating 2.72 TiB for the default topology, which took about 3 hours
+38 minutes in one fixed-disk run. Dynamic files still incur allocation overhead on first writes;
+the end-to-end savings have not been measured.
+
+On a fresh run, use the deployment transcript to compare `NestedVMs` and later stage durations.
+The transcript reports each new data disk's creation time and initial file size. Monitor `V:` free
+space and compare VHDX file sizes after disk setup and after cloud deployment:
+
+```powershell
+Get-Volume -DriveLetter V | Select-Object Size, SizeRemaining
+Get-VM -Name AzLMGMT, AzLHOST1, AzLHOST2 | Get-VMHardDiskDrive |
+    Where-Object Path -Match '-(Data|S2D)-\d+\.vhdx$' |
+    ForEach-Object { Get-VHD -Path $_.Path } |
+    Select-Object Path, VhdType, FileSize, Size
+```
+
+On a deployed node, use `Get-VirtualDisk` to check cluster volume provisioning and
+`manage-bde -status` to check BitLocker conversion mode. These are separate from the host VHDX type.
 
 ## Monitoring Containment
 

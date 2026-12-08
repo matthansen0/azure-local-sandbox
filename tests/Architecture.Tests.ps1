@@ -479,6 +479,19 @@ Describe 'Fail-fast deployment contract' {
         $orchestratorSource | Should -Match '\[switch\]\$PreflightOnly'
     }
 
+    It 'passes one resolved Arc target from preflight through both node registrations' {
+        $resolvedVersionIndex = $orchestratorSource.IndexOf('$solutionVersion = $report.targetSolutionVersion')
+        $resolvedVersionIndex | Should -BeGreaterOrEqual 0
+        $resolvedVersionIndex | Should -BeLessThan $orchestratorSource.IndexOf("Invoke-Stage -Name 'Images'")
+        $orchestratorSource | Should -Match '-TargetSolutionVersion \$solutionVersion'
+
+        $registrationIndex = $arcRegistrationSource.IndexOf('Invoke-AzStackHciArcInitialization @parameters')
+        $pendingMarkerIndex = $arcRegistrationSource.IndexOf("phase                 = 'ArcRegistrationPending'")
+        $pendingMarkerIndex | Should -BeGreaterOrEqual 0
+        $pendingMarkerIndex | Should -BeLessThan $registrationIndex
+        $arcRegistrationSource | Should -Match 'TargetSolutionVersion\s*=\s*\$TargetSolutionVersion'
+    }
+
     It 'checks the soft-deleted key vault before Arc registration, not after it' {
         # Deploy-AzureLocal.ps1 only reaches its own check hours in, so preflight has to own the early one.
         $preflightSource | Should -Match 'deletedVaults'
@@ -501,7 +514,7 @@ Describe 'Fail-fast deployment contract' {
         $cloudDeploymentSource | Should -Not -Match '\$PurgeSoftDeletedKeyVault\s*=\s*\$true'
     }
 
-    It 'retries Arc initialization only for the transient appliance download timeout' {
+    It 'retries the appliance download timeout and obtains a new token for every invocation' {
         $arcRegistrationSource | Should -Match 'PrepareKvaTimeoutError'
         $arcRegistrationSource | Should -Match '\$errorText -notmatch ''PrepareKvaTimeoutError'''
         $arcRegistrationSource | Should -Match '\[int\]\$ArcInitializationAttempts = 3'

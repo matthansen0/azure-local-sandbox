@@ -38,6 +38,7 @@ param(
     [ValidateRange(0, 100)]
     [int]$AzureLocalImageIndex = 0,
 
+    [ValidatePattern('\A(?:\d+\.){3}\d+\z')]
     [string]$TargetSolutionVersion,
 
     [switch]$Deploy,
@@ -170,10 +171,62 @@ catch {
 try {
     & (Join-Path $PSScriptRoot 'Test-HostReadiness.ps1') 6>&1
 
+    $arcStatePath = Join-Path $stateRoot 'arc-registration.json'
+    $imageStatePath = Join-Path $stateRoot 'images.json'
+    $arcStageComplete = Test-StageComplete `
+        -Stage 'ArcRegistration' `
+        -StatePath $arcStatePath `
+        -ExpectedPhases @('AzureLocalNodesArcConnected')
+
+    if (-not $arcStageComplete -and (Get-StatePhase -Path $arcStatePath) -eq 'ArcRegistrationPending') {
+        $arcState = Get-Content -LiteralPath $arcStatePath -Raw | ConvertFrom-Json
+        $pinnedVersion = $arcState.targetSolutionVersion
+        if ($pinnedVersion -notmatch '\A(?:\d+\.){3}\d+\z') {
+            throw "Arc registration state at '$arcStatePath' does not contain a valid target solution version."
+        }
+        if ($solutionVersion -and $solutionVersion -ne $pinnedVersion) {
+            throw "Arc registration already started with target version '$pinnedVersion'. Use that version to resume both nodes consistently."
+        }
+        $solutionVersion = $pinnedVersion
+    }
+
+    $imagesVerified = $null
+    $arcIsoFileName = ''
+    if (-not $arcStageComplete -and -not $solutionVersion -and -not $SkipAzurePreflight) {
+        if (-not $PreflightOnly) {
+            $imagesVerified = Test-ImageState -StatePath $imageStatePath
+        }
+        if ($imagesVerified) {
+            $imageState = Get-Content -LiteralPath $imageStatePath -Raw | ConvertFrom-Json
+            if ($imageState.PSObject.Properties['sourceMedia']) {
+                $arcIsoFileName = [string]($imageState.sourceMedia |
+                    Where-Object { $_.Media -eq 'AzureLocal' -and $_.PSObject.Properties['IsoFileName'] } |
+                    Select-Object -First 1 -ExpandProperty IsoFileName)
+            }
+        }
+        elseif ($AzureLocalIsoPath) {
+            $arcIsoFileName = [IO.Path]::GetFileName($AzureLocalIsoPath)
+        }
+    }
+    if (-not $PreflightOnly -and -not $arcStageComplete -and -not $solutionVersion -and -not $arcIsoFileName) {
+        throw 'Arc registration requires an exact target solution version. Use an original Microsoft ISO filename with Azure preflight enabled, or supply -TargetSolutionVersion. For reused images, automatic selection requires the ISO filename recorded when they were converted.'
+    }
+
     if (-not $SkipAzurePreflight) {
+        $preflightReport = Join-Path $stateRoot 'preflight.json'
         & (Join-Path $PSScriptRoot 'Test-DeploymentPreflight.ps1') `
             -ConfigurationPath $labConfigurationPath `
+            -ReportPath $preflightReport `
+            -SkipArcPlatformUpdateCheck:$arcStageComplete `
+            -ArcIsoFileName $arcIsoFileName `
             -PurgeSoftDeletedKeyVault:$PurgeSoftDeletedKeyVault 6>&1
+        if ($arcIsoFileName) {
+            $report = Get-Content -LiteralPath $preflightReport -Raw | ConvertFrom-Json
+            $solutionVersion = $report.targetSolutionVersion
+            if ($solutionVersion -notmatch '\A(?:\d+\.){3}\d+\z') {
+                throw "Preflight did not select an exact Azure Local solution version. See '$preflightReport' or pass -TargetSolutionVersion."
+            }
+        }
     }
 
     if ($PreflightOnly) {
@@ -183,7 +236,9 @@ try {
 
     # A resumed run that still has downstream state but has lost its parent images would silently rebuild
     # them and then fail later against differencing disks that no longer have a parent.
-    $imagesVerified = Test-ImageState -StatePath (Join-Path $stateRoot 'images.json')
+    if ($null -eq $imagesVerified) {
+        $imagesVerified = Test-ImageState -StatePath $imageStatePath
+    }
     if (-not $imagesVerified -and (Test-Path -LiteralPath (Join-Path $stateRoot 'nested-vms.json'))) {
         throw 'Nested VM state exists but the verified parent images are missing or no longer match their recorded hashes. Restore V:\VHDs or remove the nested VMs and their state before resuming.'
     }
@@ -195,8 +250,7 @@ try {
         throw 'Guest disks cannot be re-specialized after first boot. Rebuild the nested VMs instead of forcing GuestDisks.'
     }
 
-    $imageStatePath = Join-Path $stateRoot 'images.json'
-    if (-not (Test-ImageState -StatePath $imageStatePath)) {
+    if (-not $imagesVerified) {
         $vhdxInputs = @($WindowsServerUri, $AzureLocalUri, $WindowsServerSha256, $AzureLocalSha256)
         $isoInputs = @(
             $WindowsServerIsoPath
@@ -291,11 +345,7 @@ try {
         }
     }
 
-    $arcStatePath = Join-Path $stateRoot 'arc-registration.json'
-    if (-not (Test-StageComplete `
-        -Stage 'ArcRegistration' `
-        -StatePath $arcStatePath `
-        -ExpectedPhases @('AzureLocalNodesArcConnected'))) {
+    if (-not $arcStageComplete) {
         Invoke-Stage -Name 'ArcRegistration' -Action {
             & (Join-Path $PSScriptRoot 'Register-AzureLocalNodes.ps1') `
                 -ConfigurationPath $labConfigurationPath `

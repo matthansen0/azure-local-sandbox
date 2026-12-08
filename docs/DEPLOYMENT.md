@@ -95,6 +95,13 @@ host region is not necessarily usable as the Azure Local region:
   -AzureLocalLocation eastus
 ```
 
+For media that scans for platform updates during Arc registration, a subscription administrator
+must grant the host VM's system-assigned managed identity
+`Microsoft.AzureStackHCI/locations/platformUpdates/read` at subscription scope. The template's
+sandbox resource-group role assignment does not cover that lookup. See
+[Arc registration authorization](TROUBLESHOOTING.md#arc-registration-cannot-read-platform-updates)
+for least-privilege access and verification.
+
 ### Azure Bastion SKU
 
 `-BastionSku` defaults to `Auto`:
@@ -138,7 +145,10 @@ Readiness checks the host OS, virtualization extensions, memory, storage, Hyper-
 7. Enter the three nested credentials.
 8. Choose **Validate** for the first run.
 
-The wizard converts the ISOs into generation-2 UEFI VHDX parents, creates both Hyper-V levels, configures AD DS, DNS, and routing, registers the Azure Local nodes with Arc, and invokes cloud validation.
+The wizard checks Azure's update catalog first and selects the highest eligible patch on the
+Azure Local ISO's release. It then converts the ISOs into generation-2 UEFI VHDX parents, creates
+both Hyper-V levels, configures AD DS, DNS, and routing, registers both nodes with the selected
+version, and invokes cloud validation.
 
 After validation succeeds, launch **Azure Local Sandbox Setup** again and choose **Deploy**. Completed stages and verified parent images are reused.
 
@@ -195,9 +205,19 @@ Run the preflight before committing hours to a run:
 ```
 
 This runs the host readiness checks and the Azure checks, then stops before any stage. It covers the
-managed-identity sign-in, the sandbox resource group, the Azure Local region, and the soft-deleted key
-vault collision. Those last two are otherwise only discovered by the cloud deployment stage, roughly six
-hours in. Results are written to `C:\AzureLocalSandbox\State\preflight.json`.
+managed-identity sign-in, the sandbox resource group, the Azure Local region, explicit denials of the
+Arc platform update lookup, and a soft-deleted key vault collision. Results are written to
+`C:\AzureLocalSandbox\State\preflight.json`.
+
+Include `-AzureLocalIsoPath` in a preflight-only run to check the automatic solution-version
+selection. Keep the original Microsoft filename (`AzureLocal24H2.*.LCM.*.x64.en-us.iso`). Preflight
+queries the platform-specific catalog using the verified release baseline in
+[config/dependencies.psd1](../config/dependencies.psd1) and never switches release automatically.
+If the catalog or media release cannot be verified, the deployment stops before conversion.
+Use `-TargetSolutionVersion '<approved-four-part-version>'` with either setup entry point to pin
+a version explicitly. An explicit version is required for prebuilt VHDX media, older image
+markers without the ISO name, or unattended runs with `-SkipAzurePreflight` unless Arc is already
+complete or has a saved target.
 
 A key vault is soft-deleted for 30 days after the resource group is removed, and its name is derived from
 the subscription and resource group, so a rebuilt group collides with its own previous vault. Preflight
@@ -214,7 +234,7 @@ Run validation:
   -WindowsServerIsoPath 'C:\AzureLocalSandbox\Media\WindowsServer2025.iso' `
   -WindowsServerIsoSha256 '<trusted-sha256>' `
   -WindowsServerImageIndex <index> `
-  -AzureLocalIsoPath 'C:\AzureLocalSandbox\Media\AzureLocal.iso' `
+  -AzureLocalIsoPath 'C:\AzureLocalSandbox\Media\<original-Microsoft-Azure-Local-filename>.iso' `
   -AzureLocalIsoSha256 '<trusted-sha256>' `
   -AzureLocalImageIndex <index>
 ```

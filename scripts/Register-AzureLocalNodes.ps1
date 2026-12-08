@@ -17,6 +17,7 @@ param(
 
     [string]$DependenciesPath = (Join-Path $PSScriptRoot '..\config\dependencies.psd1'),
 
+    [ValidatePattern('\A(?:\d+\.){3}\d+\z')]
     [string]$TargetSolutionVersion,
 
     [ValidateRange(15, 120)]
@@ -140,6 +141,44 @@ function Get-ConnectedMachine {
         -ErrorAction SilentlyContinue
 }
 
+function Get-ArcNodeBootTime {
+    param(
+        [Parameter(Mandatory)][string]$VirtualMachineName,
+        [Parameter(Mandatory)][PSCredential]$Credential
+    )
+
+    Invoke-Command -VMName $VirtualMachineName -Credential $Credential -ErrorAction Stop -ScriptBlock {
+        (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime()
+    }
+}
+
+function Wait-ArcNodeRestart {
+    param(
+        [Parameter(Mandatory)][string]$VirtualMachineName,
+        [Parameter(Mandatory)][PSCredential]$Credential,
+        [Parameter(Mandatory)][datetime]$PreviousBootTime
+    )
+
+    $deadline = (Get-Date).AddMinutes(15)
+    do {
+        try {
+            $bootTime = Get-ArcNodeBootTime -VirtualMachineName $VirtualMachineName -Credential $Credential
+            if ($bootTime -gt $PreviousBootTime) {
+                return
+            }
+            $lastObservation = 'PowerShell Direct responded, but the guest boot time did not change.'
+        }
+        catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
+            $lastObservation = $_.Exception.Message
+        }
+
+        if ((Get-Date) -ge $deadline) {
+            throw "Arc initialization lost PowerShell Direct to '$VirtualMachineName' and could not confirm a guest reboot within 15 minutes. Last observation: $lastObservation"
+        }
+        Start-Sleep -Seconds 10
+    } while ($true)
+}
+
 # The credential is qualified as .\Administrator above, so the guard compares the account name.
 if (($LocalAdministratorCredential.UserName -replace '^\.\\', '') -ne 'Administrator') {
     throw "LocalAdministratorCredential must use the built-in 'Administrator' account."
@@ -151,6 +190,11 @@ if ($LocalAdministratorCredential.Password.Length -lt 14) {
 $configuration = Import-PowerShellDataFile -LiteralPath (Resolve-Path -LiteralPath $ConfigurationPath)
 $dependencies = Import-PowerShellDataFile -LiteralPath (Resolve-Path -LiteralPath $DependenciesPath)
 $context = Get-Content -LiteralPath $DeploymentContextPath -Raw | ConvertFrom-Json
+$solutionVersion = $TargetSolutionVersion
+if (-not $solutionVersion) {
+    throw 'Supply -TargetSolutionVersion or run Invoke-SandboxDeployment.ps1 to resolve an eligible version in preflight. Arc registration must not prompt for a version.'
+}
+
 $managementStatePath = 'C:\AzureLocalSandbox\State\management-plane.json'
 if (-not (Test-Path -LiteralPath $managementStatePath)) {
     throw 'Management-plane state was not found. Run Initialize-ManagementPlane.ps1 first.'
@@ -164,6 +208,17 @@ $nodeConfigurations = @($configuration.VMs | Where-Object Role -eq 'AzureLocalNo
 if ($nodeConfigurations.Count -ne 2) {
     throw "Exactly two Azure Local node definitions are required; found $($nodeConfigurations.Count)."
 }
+
+$stateFile = 'C:\AzureLocalSandbox\State\arc-registration.json'
+$recordedArcPhase = ''
+if (Test-Path -LiteralPath $stateFile) {
+    $arcState = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    $recordedArcPhase = $arcState.phase
+    if ($recordedArcPhase -eq 'ArcRegistrationPending' -and $arcState.targetSolutionVersion -ne $solutionVersion) {
+        throw "Arc registration already started with target version '$($arcState.targetSolutionVersion)'. Resume with the same version."
+    }
+}
+Write-Step "Using Azure Local target solution version $solutionVersion for both nodes."
 
 $readinessResults = foreach ($nodeConfiguration in $nodeConfigurations) {
     Write-Step "Checking Arc readiness on $($nodeConfiguration.Name)..."
@@ -296,6 +351,15 @@ $null = Connect-AzAccount `
     -Tenant $context.tenantId `
     -Subscription $context.subscriptionId
 
+if ($recordedArcPhase -ne 'AzureLocalNodesArcConnected') {
+    [ordered]@{
+        phase                 = 'ArcRegistrationPending'
+        updatedAt             = (Get-Date).ToUniversalTime().ToString('o')
+        targetSolutionVersion = $solutionVersion
+        machines              = @()
+    } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
+}
+
 $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
     $existingMachine = Get-ConnectedMachine `
         -Name $nodeConfiguration.Name `
@@ -312,16 +376,19 @@ $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
 
     $accountId = (Get-AzContext).Account.Id
     $initializationResult = $null
+    $rebootCount = 0
     for ($attempt = 1; $attempt -le $ArcInitializationAttempts -and -not $initializationResult; $attempt++) {
+        $bootTime = Get-ArcNodeBootTime -VirtualMachineName $nodeConfiguration.Name -Credential $LocalAdministratorCredential
         # Re-issued per attempt because a retry starts long after the previous token was minted.
         $accessTokenResponse = Get-AzAccessToken -ResourceUrl 'https://management.azure.com/'
         $armAccessToken = ConvertFrom-SecureToken -Token $accessTokenResponse.Token
         try {
-            Write-Step "Running Invoke-AzStackHciArcInitialization on $($nodeConfiguration.Name), attempt $attempt of $ArcInitializationAttempts. This takes 10-20 minutes per node..."
+            Write-Step "Running Invoke-AzStackHciArcInitialization on $($nodeConfiguration.Name), attempt $attempt of $ArcInitializationAttempts. A zero-day update can take over an hour and reboot the guest."
             Invoke-Command `
                 -VMName $nodeConfiguration.Name `
                 -Credential $LocalAdministratorCredential `
-                -ArgumentList $context, $armAccessToken, $accountId, $TargetSolutionVersion `
+                -ArgumentList $context, $armAccessToken, $accountId, $solutionVersion `
+                -ErrorAction Stop `
                 -ScriptBlock {
                     param(
                         $Context,
@@ -331,16 +398,14 @@ $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
                     )
 
                     $parameters = @{
-                        TenantId       = $Context.tenantId
-                        SubscriptionID = $Context.subscriptionId
-                        ResourceGroup  = $Context.resourceGroupName
-                        Region         = $Context.azureLocation
-                        Cloud          = 'AzureCloud'
-                        ArmAccessToken = $ArmAccessToken
-                        AccountID      = $AccountId
-                    }
-                    if ($TargetSolutionVersion) {
-                        $parameters.TargetSolutionVersion = $TargetSolutionVersion
+                        TenantId              = $Context.tenantId
+                        SubscriptionID        = $Context.subscriptionId
+                        ResourceGroup         = $Context.resourceGroupName
+                        Region                = $Context.azureLocation
+                        Cloud                 = 'AzureCloud'
+                        ArmAccessToken        = $ArmAccessToken
+                        AccountID             = $AccountId
+                        TargetSolutionVersion = $TargetSolutionVersion
                     }
 
                     Invoke-AzStackHciArcInitialization @parameters
@@ -348,8 +413,24 @@ $registrationResults = foreach ($nodeConfiguration in $nodeConfigurations) {
 
             $initializationResult = 'InitializationInvoked'
         }
+        catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
+            if ($_.FullyQualifiedErrorId -notmatch '^2100,PSSessionStateBroken(?:,|$)') {
+                throw
+            }
+            if ($rebootCount -ge 3) {
+                throw "Arc initialization on '$($nodeConfiguration.Name)' lost PowerShell Direct after three reboot recoveries. Check Get-ArcBootstrapStatus on the guest before resuming."
+            }
+
+            Write-Step "PowerShell Direct disconnected from $($nodeConfiguration.Name). Waiting up to 15 minutes to confirm a guest reboot..."
+            Wait-ArcNodeRestart `
+                -VirtualMachineName $nodeConfiguration.Name `
+                -Credential $LocalAdministratorCredential `
+                -PreviousBootTime $bootTime
+            $rebootCount++
+            $attempt--
+            Write-Step "$($nodeConfiguration.Name) rebooted. Resuming Arc initialization with the same solution version and a fresh ARM token."
+        }
         catch {
-            # Only the appliance image download timeout is worth repeating; every other failure is real.
             $errorText = ($_ | Out-String)
             if ($attempt -ge $ArcInitializationAttempts -or $errorText -notmatch 'PrepareKvaTimeoutError') {
                 throw
@@ -419,13 +500,13 @@ $machineState = @(
         }
     }
 )
-$stateFile = 'C:\AzureLocalSandbox\State\arc-registration.json'
 [ordered]@{
-    phase     = 'AzureLocalNodesArcConnected'
-    updatedAt = (Get-Date).ToUniversalTime().ToString('o')
-    readiness = @($readinessResults)
-    invocation = @($registrationResults)
-    machines  = $machineState
+    phase                 = 'AzureLocalNodesArcConnected'
+    updatedAt             = (Get-Date).ToUniversalTime().ToString('o')
+    targetSolutionVersion = $solutionVersion
+    readiness             = @($readinessResults)
+    invocation            = @($registrationResults)
+    machines              = $machineState
 } | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $stateFile -Encoding UTF8
 
 $machineState | Format-Table -AutoSize

@@ -35,6 +35,12 @@
     }
 
     AzureLocal = @{
+        # Catalog baselines verified against the Arc bootstrap update API for these media releases.
+        PlatformUpdateCatalogBaselines = @{
+            '12.2610' = '12.2610.1004.0'
+            '12.2611' = '12.2611.1004.0'
+        }
+
         # The Arc bootstrap service rejects any other region, and it only reports this once the
         # nodes are already built and registering, hours into a deployment.
         SupportedRegions = @(

@@ -53,7 +53,9 @@ Premium SSD data disks):
 Deallocated cost is disk charges only (9× P30). Deallocate the VM when not in use
 and delete the resource group when the lab is no longer needed.
 
-End-to-End, the deployment takes ~6 hours due to the serialized nature of an Azure Local deployment.
+Budget roughly six hours end to end, not including ISO downloads. Actual time varies with host
+storage and the Azure Local service stages. See [nested disk provisioning](docs/TECHNICAL.md#nested-disk-provisioning)
+for how to measure the local storage work.
 
 ## Quick Start
 

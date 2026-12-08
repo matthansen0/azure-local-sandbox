@@ -231,6 +231,17 @@ function Register-ContinuationTask {
         -Force | Out-Null
 }
 
+function Get-PoolableDataDisk {
+    # Storage Spaces can report unused space on the OS disk as poolable.
+    $dataDiskIds = @(
+        Get-Disk |
+            Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and -not [string]::IsNullOrWhiteSpace($_.UniqueId) } |
+            Select-Object -ExpandProperty UniqueId
+    )
+
+    Get-PhysicalDisk | Where-Object { $_.CanPool -and $_.UniqueId -in $dataDiskIds }
+}
+
 function Initialize-NestedVmStorage {
     $existingVolume = Get-Volume -DriveLetter V -ErrorAction SilentlyContinue
     if ($existingVolume) {
@@ -243,9 +254,9 @@ function Initialize-NestedVmStorage {
 
     $storagePool = Get-StoragePool -FriendlyName $StoragePoolName -ErrorAction SilentlyContinue
     if (-not $storagePool) {
-        $poolableDisks = @(Get-PhysicalDisk | Where-Object { $_.CanPool })
+        $poolableDisks = @(Get-PoolableDataDisk)
         if ($poolableDisks.Count -lt 4) {
-            throw "At least four poolable data disks are required; found $($poolableDisks.Count)."
+            throw "At least four poolable data disks identifiable by Windows as neither boot nor system disks are required; found $($poolableDisks.Count)."
         }
 
         $storageSubsystem = Get-StorageSubSystem |
@@ -256,6 +267,7 @@ function Initialize-NestedVmStorage {
             throw 'The Windows Storage subsystem was not found.'
         }
 
+        Write-Step "Creating storage pool '$StoragePoolName' from $($poolableDisks.Count) dedicated data disks."
         $storagePool = New-StoragePool `
             -FriendlyName $StoragePoolName `
             -StorageSubsystemUniqueId $storageSubsystem.UniqueId `

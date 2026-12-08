@@ -6,9 +6,8 @@
 Checks the Azure-side prerequisites that would otherwise only fail hours into a deployment.
 
 .DESCRIPTION
-The managed-identity sign-in and the soft-deleted key vault collision are both first exercised by
-Deploy-AzureLocal.ps1, which runs after the images, guests, management plane and Arc registration are
-already built. Running the same checks up front turns a six-hour failure into a first-minute one.
+Checks managed-identity access for Arc registration and checks for a soft-deleted key vault before
+building the nested environment.
 #>
 
 [CmdletBinding()]
@@ -20,6 +19,10 @@ param(
     [string]$DependenciesPath = (Join-Path $PSScriptRoot '..\config\dependencies.psd1'),
 
     [string]$ReportPath = 'C:\AzureLocalSandbox\State\preflight.json',
+
+    [switch]$SkipArcPlatformUpdateCheck,
+
+    [string]$ArcIsoFileName,
 
     # Purging is irreversible, so a blocking vault is reported rather than removed unless this is set.
     [switch]$PurgeSoftDeletedKeyVault
@@ -57,6 +60,68 @@ function Add-PreflightCheck {
         Passed = $Passed
         Detail = $Detail
     })
+}
+
+function Add-ArcPlatformUpdateCheck {
+    param(
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$Location
+    )
+
+    $scope = "/subscriptions/$SubscriptionId"
+    $action = 'Microsoft.AzureStackHCI/locations/platformUpdates/read'
+    # Probe the same authorization path as Arc bootstrap before the media and its version are known.
+    $response = Invoke-AzRestMethod -Method GET -Path "$scope/providers/Microsoft.AzureStackHCI/locations/$Location/platformUpdates/0.0.0.0?api-version=2025-12-01-preview&solution-type=HCI&platform-version=0.0.0.0"
+    if ($response.StatusCode -eq 403 -and $response.Content -match [regex]::Escape($action)) {
+        Add-PreflightCheck -Name 'Azure Local platform update access' -Passed $false `
+            -Detail "Grant the host VM managed identity '$action' at '$scope'. A sandbox resource-group role cannot authorize this lookup."
+    }
+    elseif ($response.StatusCode -eq 200) {
+        Add-PreflightCheck -Name 'Azure Local platform update access' -Passed $true -Detail $scope
+    }
+    else {
+        Write-Warning "The Azure Local platform update access probe returned HTTP $($response.StatusCode). This does not verify the host identity's access to the actual update."
+    }
+}
+
+function Resolve-ArcSolutionVersion {
+    param(
+        [Parameter(Mandatory)][string]$IsoFileName,
+        [Parameter(Mandatory)][hashtable]$CatalogBaselines,
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$Location
+    )
+
+    if ($IsoFileName -notmatch '\AAzureLocal24H2\.\d+\.\d+\.LCM\.(?<Platform>(?:\d+\.){3}\d+)\.x64\.[a-z]{2}-[a-z]{2}\.iso\z') {
+        throw "Cannot identify the platform version from '$IsoFileName'. Keep the original Microsoft ISO filename or pass -TargetSolutionVersion with an approved version."
+    }
+
+    $platformVersion = [version]$Matches.Platform
+    $release = $platformVersion.ToString(2)
+    if (-not $CatalogBaselines.ContainsKey($release)) {
+        throw "No verified update catalog baseline is configured for Azure Local release '$release'. Pass -TargetSolutionVersion with an approved version."
+    }
+    $baseline = $CatalogBaselines[$release]
+    $path = "/subscriptions/$SubscriptionId/providers/Microsoft.AzureStackHCI/locations/$Location/platformUpdates/${baseline}?api-version=2025-12-01-preview&solution-type=HCI&platform-version=$platformVersion"
+    $response = Invoke-AzRestMethod -Method GET -Path $path
+    if ($response.StatusCode -ne 200) {
+        throw "Azure Local update catalog for '$platformVersion' in '$Location' returned HTTP $($response.StatusCode): $($response.Content)"
+    }
+
+    $catalog = $response.Content | ConvertFrom-Json
+    $eligibleVersions = foreach ($update in $catalog.properties.platformUpdateDetails) {
+        $candidate = [version]$update.validatedSolutionRecipeVersion
+        $candidatePlatform = [version]$update.platformVersion
+        if ($candidate.ToString(2) -eq $release -and $candidatePlatform.ToString(2) -eq $release -and
+            $candidatePlatform -ge $platformVersion) {
+            $candidate
+        }
+    }
+    $selectedVersion = $eligibleVersions | Sort-Object -Descending | Select-Object -First 1
+    if (-not $selectedVersion) {
+        throw "Azure listed no eligible Azure Local '$release' updates for platform '$platformVersion' in '$Location'. Use supported media or pass an approved -TargetSolutionVersion."
+    }
+    return $selectedVersion.ToString()
 }
 
 function Install-NuGetProvider {
@@ -190,6 +255,7 @@ Import-Module `
     -Force
 
 Write-Step 'Signing in to Azure with the host managed identity...'
+$resolvedArcVersion = $null
 $signedIn = $false
 $azureContext = $null
 try {
@@ -228,6 +294,25 @@ if ($signedIn) {
         -Name 'Sandbox resource group' `
         -Passed ([bool]$resourceGroupReadable) `
         -Detail $(if ($resourceGroupReadable) { $context.resourceGroupName } else { "Cannot read '$($context.resourceGroupName)'; the managed identity may lack a role assignment" })
+
+    if ($subscriptionMatches -and $regionSupported -and -not $SkipArcPlatformUpdateCheck) {
+        if ($ArcIsoFileName) {
+            try {
+                $resolvedArcVersion = Resolve-ArcSolutionVersion `
+                    -IsoFileName $ArcIsoFileName `
+                    -CatalogBaselines $dependencies.AzureLocal.PlatformUpdateCatalogBaselines `
+                    -SubscriptionId $context.subscriptionId `
+                    -Location $context.azureLocation
+                Add-PreflightCheck -Name 'Azure Local target solution version' -Passed $true -Detail $resolvedArcVersion
+            }
+            catch {
+                Add-PreflightCheck -Name 'Azure Local target solution version' -Passed $false -Detail $_.Exception.Message
+            }
+        }
+        else {
+            Add-ArcPlatformUpdateCheck -SubscriptionId $context.subscriptionId -Location $context.azureLocation
+        }
+    }
 
     # The vault name is derived from subscription and resource group, so a rebuilt group hits its own
     # soft-deleted vault. Deploy-AzureLocal.ps1 only discovers this after Arc registration completes.
@@ -277,6 +362,7 @@ $failedChecks = @($results | Where-Object { -not $_.Passed })
 [ordered]@{
     phase     = if ($failedChecks.Count -eq 0) { 'PreflightPassed' } else { 'PreflightFailed' }
     updatedAt = (Get-Date).ToUniversalTime().ToString('o')
+    targetSolutionVersion = $resolvedArcVersion
     checks    = @($results)
 } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $ReportPath -Encoding UTF8
 

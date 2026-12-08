@@ -40,6 +40,7 @@ Use `-ForceStage` only after understanding the stage boundary:
   -LocalAdministratorCredential $localCredential `
   -DomainAdministratorCredential $domainCredential `
   -LcmCredential $lcmCredential `
+  -TargetSolutionVersion '<approved-four-part-version>' `
   -ForceStage ManagementPlane,ArcRegistration
 ```
 
@@ -57,6 +58,19 @@ Available values:
 The orchestrator blocks unsafe image replacement after differencing disks exist and blocks guest-disk specialization after first boot. Rebuild the nested VMs in those cases.
 
 ## Common Problems
+
+### ManagementPlane fails with WIN32 9901 creating the AD DNS zone
+
+After promotion, `Get-ADDomain` can succeed before DNS has loaded `DomainDnsZones.<domain>`.
+`WIN32 9901` reports that the DNS directory partition is not available to the zone creation
+operation. The parent-zone DNS delegation warning during promotion is expected for this isolated
+forest; it is not the error that stopped the run.
+
+Current source retries zone creation for up to 10 minutes and accepts a zone created by promotion
+in the meantime. Resume with the same credentials and deployment mode; do not force an earlier
+stage or rebuild the VMs. If it still fails, run `Get-DnsServerDirectoryPartition` on `JumpstartDC`
+and inspect its **DNS Server** event log. A domain that responds on LDAP is not proof that its SOA
+and DC locator SRV records are published.
 
 ### AD preparation fails because the AD drive does not exist
 
@@ -266,6 +280,42 @@ The Developer SKU is offered only in the regions listed in `config/dependencies.
 
 The Developer SKU also allows only one VM session at a time and does not support virtual network peering. Use `-BastionSku Standard` when either limit matters.
 
+### Arc registration cannot read platform updates
+
+If Arc bootstrap returns `AuthorizationFailed` for
+`Microsoft.AzureStackHCI/locations/platformUpdates/read`, have a subscription administrator grant
+that action to the **system-assigned managed identity of LocalBox-Client**. Use a
+[custom role](https://learn.microsoft.com/azure/role-based-access-control/custom-roles)
+containing only that action, assigned at subscription scope. If Azure does not accept the
+individual preview action in a custom role, use `Microsoft.AzureStackHCI/*/read` to limit reads
+to the Azure Local provider. In a dedicated lab subscription, built-in **Reader** at subscription
+scope also covers this action but can read other resources. Keep the existing sandbox
+resource-group assignments; they are still needed for Azure writes.
+
+Before resuming, retry the exact ARM GET URL from the error as the host identity, not as an
+interactive Azure administrator:
+
+```powershell
+$context = Get-Content C:\AzureLocalSandbox\State\deployment-context.json -Raw | ConvertFrom-Json
+$updateUri = [uri]'<ARM update URL from the error, on one line>'
+Disable-AzContextAutosave -Scope Process | Out-Null
+Connect-AzAccount -Identity -Tenant $context.tenantId -Subscription $context.subscriptionId -Scope Process | Out-Null
+(Invoke-AzRestMethod -Method GET -Path $updateUri.PathAndQuery).StatusCode
+```
+
+Wait for HTTP `200` before resuming with the original arguments and credentials. A `403` after
+the grant can mean it has not propagated yet. Do not rebuild the VMs, rerun host provisioning,
+or force completed stages.
+
+### Arc registration asks to select an update
+
+Older staged scripts omitted `-TargetSolutionVersion` and can pause at Microsoft's interactive
+update menu. Choose the same full solution version on both nodes, or cancel only the paused
+setup command and rerun it with `-TargetSolutionVersion '<approved-four-part-version>'` and the
+original arguments. Completed stages are reused. Do not reboot the host or launch two concurrent
+setup commands. Current scripts choose a compatible same-release patch during preflight when
+they have the original ISO filename, or require an explicit version before starting deployment.
+
 ### Arc registration waits or times out
 
 Check from each Azure Local node:
@@ -277,6 +327,16 @@ Check from each Azure Local node:
 - `Invoke-AzStackHciArcInitialization` is available in the Azure Local image.
 
 The registration script prints each node's current Arc status while polling.
+
+### Arc initialization disconnects after a zero-day update
+
+If the last update status was `RebootPending` and PowerShell Direct reported `2100,PSSessionStateBroken`,
+the guest may have restarted as part of the update. Microsoft requires
+[rerunning Arc initialization after the reboot](https://learn.microsoft.com/azure/azure-local/deploy/deployment-without-azure-arc-gateway?tabs=script).
+The current script confirms that the guest rebooted, then resumes it automatically using a
+fresh ARM token and the same target version. If recovery stops, check `Get-ArcBootstrapStatus`
+inside the guest and rerun the sandbox with the same `-TargetSolutionVersion`. Do not reboot the
+outer host, delete the VM, or force any completed stage.
 
 ### Cloud validation fails
 

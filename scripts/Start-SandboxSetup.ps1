@@ -22,6 +22,9 @@ param(
     [ValidateSet('Validate', 'Deploy')]
     [string]$Mode,
 
+    [ValidatePattern('\A(?:\d+\.){3}\d+\z')]
+    [string]$TargetSolutionVersion,
+
     [switch]$SkipDownloadPages
 )
 
@@ -309,6 +312,9 @@ $deploymentParameters = @{
 }
 foreach ($entry in $mediaParameters.GetEnumerator()) {
     $deploymentParameters[$entry.Key] = $entry.Value
+}
+if ($TargetSolutionVersion) {
+    $deploymentParameters.TargetSolutionVersion = $TargetSolutionVersion
 }
 if ($Mode -eq 'Deploy') {
     $deploymentParameters.Deploy = $true

@@ -17,6 +17,11 @@ Two gates run first, and neither costs meaningful time or money:
 
 `-PreflightOnly` stops after these. `-SkipAzurePreflight` runs only the first.
 
+If Arc registration is pending and no version is pinned, a normal deployment checks Azure's
+platform update catalog against the original Azure Local ISO filename. It selects the highest
+eligible solution version on that ISO's release before starting any stage. Without a verified
+automatic choice, the operator must supply `-TargetSolutionVersion`.
+
 A resumed run additionally fails if `nested-vms.json` exists while the verified parent images do not,
 because rebuilding parent images under existing differencing disks produces guests that cannot boot.
 
@@ -29,7 +34,7 @@ because rebuilding parent images under existing differencing disks produces gues
 | 3 | GuestDisks | `guest-disks.json` | `GuestDisksSpecialized` | ~10 min |
 | 4 | LevelOne | `level-one-guests.json` | `LevelOneGuestsReady` | ~10 min |
 | 5 | ManagementPlane | `management-plane.json` | `ManagementPlaneReady` | 15-20 min |
-| 6 | ArcRegistration | `arc-registration.json` | `AzureLocalNodesArcConnected` | up to 60 min |
+| 6 | ArcRegistration | `arc-registration.json` | `AzureLocalNodesArcConnected` | 10-20 min per node without a zero-day update; longer with updates and reboots |
 | 7 | Validation | `azure-local-deployment.json` | `AzureLocalValidated`, `AzureLocalDeployed` | 2.5-3 h |
 | 8 | Deployment | `azure-local-deployment.json` | `AzureLocalDeployed` | 2.5-3 h |
 | 9 | FinalValidation | none | none | ~5 min |
@@ -46,6 +51,10 @@ forward into preflight instead.
 `Images` is verified rather than trusted. `Test-ImageState` re-reads `images.json`, confirms both images
 exist, and re-hashes each one against the recorded SHA-256. Every other stage is trusted on its recorded
 phase alone.
+
+Before either node is registered, Arc records `ArcRegistrationPending` and the selected target in
+`arc-registration.json`. That phase does not skip the stage; it pins the same version on retry
+even if Azure publishes a newer patch between attempts.
 
 State lives on the OS disk (`C:`) and the parent images live on the data disk (`V:`). Both survive a
 deallocate, so a stopped and restarted host resumes from the last completed stage. Losing either one
@@ -70,8 +79,10 @@ Forcing `ArcRegistration`, `Validation`, or `Deployment` is safe; each is idempo
 
 - `Images` monitors DISM for CPU and disk progress and stops it after `-ApplyStallMinutes` (default 20)
   without either. A stall is reported as a hang rather than left to run out the clock.
-- `ArcRegistration` retries `Invoke-AzStackHciArcInitialization` up to `-ArcInitializationAttempts`
-  (default 3) times, but only when the failure is `PrepareKvaTimeoutError`, the appliance image download
-  timeout. Every other failure is raised immediately. The ARM token is re-issued per attempt.
+- `ArcRegistration` retries `PrepareKvaTimeoutError` up to `-ArcInitializationAttempts` total attempts
+  (default 3). If the Hyper-V socket closes during initialization, it waits up to 15 minutes for
+  PowerShell Direct and a changed guest boot time. On a confirmed reboot it resumes the same node
+  with the same solution version and a fresh ARM token. Up to three reboot recoveries per node
+  are allowed independently of the download retry limit. A disconnect alone is not success.
 - `Validation` and `Deployment` delete a `deploymentSettings` resource left in a `Failed` state before
   resubmitting, because otherwise Azure returns the previous failure forever.

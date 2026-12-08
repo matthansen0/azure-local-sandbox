@@ -233,8 +233,11 @@ function Add-LabDataDisk {
     )
 
     if (-not (Test-Path -LiteralPath $Path)) {
-        # Fixed avoids block-allocation overhead that caps S2D IOPS
-        New-VHD -Path $Path -SizeBytes $SizeBytes -Fixed | Out-Null
+        Write-Step "Creating dynamic VHDX '$Path' ($($SizeBytes / 1GB) GiB capacity)..."
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        $virtualDisk = New-VHD -Path $Path -SizeBytes $SizeBytes -Dynamic
+        $timer.Stop()
+        Write-Step ("Created '$Path' in {0:F2} s (initial file size: {1:F1} MiB)." -f $timer.Elapsed.TotalSeconds, ($virtualDisk.FileSize / 1MB))
     }
 
     $attachedPaths = @(Get-VMHardDiskDrive -VMName $VirtualMachineName | Select-Object -ExpandProperty Path)

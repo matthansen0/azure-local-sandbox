@@ -488,7 +488,12 @@ try {
         updatedAt   = (Get-Date).ToUniversalTime().ToString('o')
         sourceMedia = @(
             @{ Media = 'WindowsServer'; Sha256 = $windowsSourceHash; ImageIndex = $WindowsServerImageIndex }
-            @{ Media = 'AzureLocal'; Sha256 = $azureLocalSourceHash; ImageIndex = $AzureLocalImageIndex }
+            @{
+                Media       = 'AzureLocal'
+                Sha256      = $azureLocalSourceHash
+                ImageIndex  = $AzureLocalImageIndex
+                IsoFileName = [IO.Path]::GetFileName($AzureLocalIsoPath)
+            }
         )
         images      = $images
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $StateFile -Encoding UTF8

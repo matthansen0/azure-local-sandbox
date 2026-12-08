@@ -851,6 +851,48 @@ exit /b 0
                     Import-Module ActiveDirectory
                     Import-Module DnsServer
 
+                    function Initialize-DomainDnsZone {
+                        param(
+                            [Parameter(Mandatory)]
+                            [string]$DomainName
+                        )
+
+                        $partitionName = "DomainDnsZones.$DomainName"
+                        $deadline = (Get-Date).AddMinutes(10)
+                        $reportedWait = $false
+                        while ($true) {
+                            try {
+                                if (Get-DnsServerZone -ErrorAction Stop | Where-Object ZoneName -eq $DomainName) {
+                                    return
+                                }
+
+                                $null = Add-DnsServerPrimaryZone `
+                                    -Name $DomainName `
+                                    -ReplicationScope Domain `
+                                    -DynamicUpdate Secure `
+                                    -ErrorAction Stop
+                                break
+                            }
+                            catch {
+                                # DNS can still be loading AD partitions, or promotion can create the zone in parallel.
+                                if ($_.FullyQualifiedErrorId -notmatch '^WIN32 (9568|9609|9717|9718|9901|9903|9905),') {
+                                    throw
+                                }
+                                if ((Get-Date) -ge $deadline) {
+                                    throw "DNS zone '$DomainName' on '$env:COMPUTERNAME' was not ready after 10 minutes. Check '$partitionName' with Get-DnsServerDirectoryPartition and review the DNS Server event log. Last error: $($_.FullyQualifiedErrorId): $($_.Exception.Message)"
+                                }
+                                if (-not $reportedWait) {
+                                    Write-Warning "Waiting for DNS zone '$DomainName' on '$env:COMPUTERNAME' ($($_.FullyQualifiedErrorId))."
+                                    $reportedWait = $true
+                                }
+                                Start-Sleep -Seconds 15
+                            }
+                        }
+
+                        Restart-Service -Name Netlogon -Force
+                        Register-DnsClient
+                    }
+
                     function Wait-ActiveDirectoryProviderDrive {
                         param(
                             [Parameter(Mandatory)]
@@ -910,16 +952,7 @@ exit /b 0
                         }
                     }
 
-                    # Promotion can complete without the forward lookup zone when the DNS server starts
-                    # before AD DS signals initial synchronisation, leaving the domain unresolvable.
-                    if (-not (Get-DnsServerZone -Name $Configuration.Domain.Fqdn -ErrorAction SilentlyContinue)) {
-                        Add-DnsServerPrimaryZone `
-                            -Name $Configuration.Domain.Fqdn `
-                            -ReplicationScope Domain `
-                            -DynamicUpdate Secure
-                        Restart-Service -Name Netlogon -Force
-                        Register-DnsClient
-                    }
+                    Initialize-DomainDnsZone -DomainName $Configuration.Domain.Fqdn
 
                     $locatorRecord = "_ldap._tcp.dc._msdcs.$($Configuration.Domain.Fqdn)"
                     $zoneDeadline = (Get-Date).AddMinutes(5)

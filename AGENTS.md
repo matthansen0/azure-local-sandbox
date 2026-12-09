@@ -215,31 +215,23 @@ Do not reintroduce these. Each one cost real time to find.
   both nodes, billing this lab's telemetry, including Sentinel security events, to a workspace
   the sandbox does not own. See [monitoring containment](docs/TECHNICAL.md#monitoring-containment).
 
-## Still unproven
+## Live verification and remaining gaps
 
-The first successful run applied fixes while it was in flight, so no single clean pass has been
-observed end to end. A second round of local QA on 2026-08-27 closed most of the gap without
-spending anything: the repository suite, the host readiness gate, the Azure preflight gate, and the
-full 35 check validation were all run against the live environment on the shipped code, and the
-pure functions were unit tested by extracting them from source. That QA found four more defects,
-two of them in the fixes themselves, including an Arc stage guard that would have failed every
-fresh run.
+On 2026-12-08, an unattended rebuild ran from verified ISOs through final validation in about
+7 hours 50 minutes. Both nodes installed the selected Azure Local solution update and connected
+to Arc, Azure reported deployment success, and all 35 final checks passed. The rebuild kept
+the existing E32s_v6 outer host and did not replace its Azure disks or reboot it.
 
-What a fresh deployment still has to prove:
+Not covered by that run:
 
-- `Register-AzureLocalNodes.ps1` end to end. Its guard is unit tested but the script has not
-  executed since it changed.
-- `Start-SandboxSetup.ps1`. Its parameter contract against the orchestrator is verified statically
-  and its helpers return values that satisfy their guarded targets, but the prompts and the image
-  index picker have never been driven.
-- The cold PSGallery bootstrap on a freshly promoted domain controller. The original failure was
-  environmental. The code can no longer hang; worst case it stops within fifteen minutes and names
-  the cause.
+- Fresh Azure host provisioning with `-HighPerformanceStorage`. The template compiles and
+  the retry checks are exercised with mocked Azure responses, but the zonal E64s_v6 host
+  and Premium SSD v2 disks were not provisioned live.
+- The interactive prompts and image index picker in `Start-SandboxSetup.ps1`. The rebuild
+  used the unattended orchestrator instead.
 - `Initialize-ManagementPlane.ps1` after a partial AD preparation failure. The missing-`AD:` repair
-  and unconditional convergence path are unit tested, but have not yet completed on a live freshly
-  promoted controller.
-
-Nothing else in the repository is known to be untested against a real run.
+  and unconditional convergence path are unit tested; the rebuild did not exercise recovery
+  from a partial failure.
 
 ## Handoff checklist
 

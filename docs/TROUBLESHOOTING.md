@@ -368,8 +368,10 @@ submitting. Purge protection is not enabled, so recovery is:
 az keyvault purge --name <vault-name> --location <azure-location>
 ```
 
-Passing `-PurgeSoftDeletedKeyVault` to `Invoke-SandboxDeployment.ps1` purges it automatically instead.
-Purging is irreversible, so it never happens without that switch.
+Passing `-PurgeSoftDeletedKeyVault` to `Invoke-SandboxDeployment.ps1` purges it automatically if
+the host identity has permission. Otherwise, ask a subscription administrator to purge it from
+outside the lab. Purging is irreversible and only needed to reuse the name before retention
+expires. Using a different resource group name avoids the collision.
 
 The managed identity is scoped to the resource group and may not be able to read subscription-level deleted vaults, in which case the preflight check is skipped and Azure reports the conflict during validation instead. Run `az keyvault list-deleted --resource-type vault` from your workstation to confirm.
 
@@ -383,8 +385,23 @@ The managed identity is scoped to the resource group and may not be able to read
 
 ## Cleanup
 
-The environment remains expensive while deallocated because disks, Bastion, and NAT Gateway still incur charges. Delete the complete resource group when finished:
+Deallocating the VM stops compute charges, but disks, Bastion, and NAT Gateway can still incur
+charges. For permanent teardown, delete the dedicated sandbox resource group. This also deletes
+the outer VM and all nested VMs. Save any logs you need and run the deletion **from outside
+`LocalBox-Client`**, in the correct subscription. If Azure blocks the deletion, check the
+resource group and its resources for [deletion locks](https://learn.microsoft.com/azure/azure-local/manage/decommission-azure-local#prerequisites).
 
 ```powershell
 az group delete --name rg-azure-local-sandbox --yes --no-wait
 ```
+
+Use your actual resource group name if you overrode the default. `--no-wait` only submits the
+request; confirm the resource group is gone in the portal.
+
+- **Key Vault:** No purge is required for permanent teardown. For a same-name rebuild within
+  the vault's retention window, see [key vault name conflicts](#key-vault-name-is-already-in-use-after-deleting-the-resource-group).
+- **Shared subscription:** Leave external monitoring resources alone. If a custom
+  subscription-scoped Arc update read role was created just for this lab, review its assignments
+  before removing it. Resource group deletion does not remove that role definition.
+- **Keeping the outer VM:** Do not delete the resource group. Remove any temporary encrypted
+  credential exports once you no longer need them.

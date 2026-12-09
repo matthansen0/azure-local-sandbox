@@ -55,11 +55,13 @@ checked December 8, 2026 (no discounts; 730 hours/month for P30 disks):
 
 These estimates exclude networking, paid Bastion, monitoring, and any Azure Local service
 charges. Deallocating the VM stops compute charges, not disk or network charges. Delete the
-resource group when the lab is no longer needed.
+resource group when the lab is no longer needed. See [cleanup and same-name rebuilds](docs/TROUBLESHOOTING.md#cleanup).
 
-Budget roughly six hours end to end, not including ISO downloads. Actual time varies with host
-storage and the Azure Local service stages. See [nested disk provisioning](docs/TECHNICAL.md#nested-disk-provisioning)
-for how to measure the local storage work.
+Allow a full day. The December 8, 2026 unattended in-VM rebuild took about 7 hours 50 minutes
+on an existing host with ISOs already available, including both nodes' required updates.
+Provisioning the outer host and downloading the ISOs are additional. See
+[nested disk provisioning](docs/TECHNICAL.md#nested-disk-provisioning) for how to measure the
+local storage work.
 
 ## Quick Start
 
